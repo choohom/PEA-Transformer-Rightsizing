@@ -1,0 +1,21 @@
+Snapshot Name: v1-saved
+Saved At: 2026-11-27T23:49 (UTC-8)
+Archive File: .snapshots/v1-saved.tar.gz
+
+Included Rules & Features in this Version:
+1. 34 PEA Offices Analysis: Sorted descending by eligible rightsizing transformer count (left-to-right).
+2. Rightsizing Criteria (หม้อแปลงเข้าเกณฑ์ลดขนาด):
+   - Target kVA: 100, 160, 250 kVA
+   - Load < 30% for 3 consecutive years (2 years ago, 1 year ago, current year)
+   - New load after downsizing < 50% (or matching selected TR Matching target range)
+   - Excluded location keywords (สถานที่ติดตั้ง): จัดสรร, หมู่บ้าน, โครงการ, สถานีอัดประจุ, เช่า, ค่าย, EV
+3. TR Matching:
+   - Two-tier matching without duplicate transformers:
+     - Priority 1: Within the same กฟฟ. (34 offices)
+     - Priority 2: Within the same กฟฟ.13 จุดรวมงาน (Column AJ)
+   - Selectable target new load % buttons: < 60% (50-60%), < 50% (40-49.99%), < 40% (30-39.99%)
+   - Clickable source and target PEA transformer codes jumping to Transformer Map (MapLibre GL)
+4. Excel export updated with matching tier & source/target office/hub columns.
+
+Restore Command (from /app/applet):
+tar -xzf .snapshots/v1-saved.tar.gz

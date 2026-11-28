@@ -2,6 +2,7 @@ export interface TransformerRecord {
   id: string;
   trCode: string; // PEA หม้อแปลง (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ A เป็นข้อมูลตั้งต้น)
   feaOffice: string; // กฟฟ. (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AG)
+  hubOffice?: string; // กฟฟ.13 จุดรวมงาน (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AJ)
   feeder: string;
   ratedKva: number; // พิกัดเดิม (kVA) (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ D)
   year1LoadPct: number; // โหลด 2 ปีก่อน (%) จากชีท "ข้อมูล 2 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 2 ปี)
@@ -51,6 +52,48 @@ export const PEA_OFFICES = [
   "กฟส.เทพา"
 ];
 
+export const OFFICE_TO_HUB_13: Record<string, string> = {
+  "กฟจ.ยะลา": "กฟจ.ยะลา",
+  "กฟส.บันนังสตา": "กฟจ.ยะลา",
+  "กฟส.รามัน": "กฟจ.ยะลา",
+  "กฟส.เบตง": "กฟส.เบตง",
+  "กฟจ.นราธิวาส": "กฟจ.นราธิวาส",
+  "กฟส.ระแงะ": "กฟจ.นราธิวาส",
+  "กฟส.รือเสาะ": "กฟจ.นราธิวาส",
+  "กฟส.ตากใบ": "กฟจ.นราธิวาส",
+  "กฟส.สุไหงโก-ลก": "กฟส.สุไหงโก-ลก",
+  "กฟจ.ปัตตานี": "กฟจ.ปัตตานี",
+  "กฟส.โคกโพธิ์": "กฟจ.ปัตตานี",
+  "กฟส.หนองจิก": "กฟจ.ปัตตานี",
+  "กฟส.สายบุรี": "กฟส.สายบุรี",
+  "กฟส.มายอ": "กฟส.สายบุรี",
+  "กฟจ.สงขลา": "กฟจ.สงขลา",
+  "กฟส.สิงหนคร": "กฟจ.สงขลา",
+  "กฟส.ระโนด": "กฟจ.สงขลา",
+  "กฟส.สทิงพระ": "กฟจ.สงขลา",
+  "กฟส.หาดใหญ่": "กฟส.หาดใหญ่",
+  "กฟส.รัตภูมิ": "กฟส.หาดใหญ่",
+  "กฟส.นาหม่อม": "กฟส.หาดใหญ่",
+  "กฟส.สะเดา": "กฟส.สะเดา",
+  "กฟส.พังลา": "กฟส.สะเดา",
+  "กฟส.จะนะ": "กฟส.จะนะ",
+  "กฟส.นาทวี": "กฟส.จะนะ",
+  "กฟส.สะบ้าย้อย": "กฟส.จะนะ",
+  "กฟส.เทพา": "กฟส.จะนะ",
+  "กฟจ.สตูล": "กฟจ.สตูล",
+  "กฟส.ละงู": "กฟจ.สตูล",
+  "กฟส.ควนกาหลง": "กฟจ.สตูล",
+  "กฟจ.พัทลุง": "กฟจ.พัทลุง",
+  "กฟส.ควนขนุน": "กฟจ.พัทลุง",
+  "กฟส.ตะโหมด": "กฟส.ตะโหมด",
+  "กฟส.ปากพะยูน": "กฟส.ตะโหมด"
+};
+
+export function getHub13ForOffice(office: string): string {
+  const trimmed = (office || '').trim();
+  return OFFICE_TO_HUB_13[trimmed] || trimmed;
+}
+
 // Format PEA transformer number to ensure all digits are complete (YY-XXXXXX, 6 digits serial)
 export function formatPeaTransformerCode(raw: string | number | undefined | null): string {
   if (!raw) return '';
@@ -95,6 +138,7 @@ export function generateInitialTransformers(): TransformerRecord[] {
     id: 'tr_sample_56_014418',
     trCode: '56-014418',
     feaOffice: 'กฟจ.สงขลา',
+    hubOffice: getHub13ForOffice('กฟจ.สงขลา'),
     feeder: 'F-1 (สงขลา)',
     ratedKva: 100,
     year1LoadPct: 16.5, // โหลด 2 ปีก่อน (%)
@@ -158,6 +202,7 @@ export function generateInitialTransformers(): TransformerRecord[] {
         id: `tr_${idCounter}`,
         trCode,
         feaOffice: office,
+        hubOffice: getHub13ForOffice(office),
         feeder: `F-${(idCounter % 5) + 1} (${office.replace('กฟฟ. ', '')})`,
         ratedKva,
         year1LoadPct: y1,
@@ -197,32 +242,36 @@ export interface RightsizingEvaluation {
   reason: string;
 }
 
-export function evaluateTransformerRightsizing(tr: TransformerRecord, maxNewLoadPct = 50): RightsizingEvaluation {
-  // เงื่อนไขยกเว้น: ไม่เอาหม้อแปลงที่สถานที่ติดตั้ง มีคำว่า "จัดสรร", "หมู่บ้าน", "โครงการ", "สถานีอัดประจุ" หรือ "EV" เข้ามาคำนวณในระบบนี้
-  if (tr.location) {
-    const locUpper = tr.location.toUpperCase();
-    const isExcluded = tr.location.includes('จัดสรร') ||
-                       tr.location.includes('หมู่บ้าน') ||
-                       tr.location.includes('โครงการ') ||
-                       tr.location.includes('สถานีอัดประจุ') ||
-                       locUpper.includes('EV');
+export function getMatchedExcludedLocationTerms(location?: string): string[] {
+  if (!location) return [];
+  const locUpper = location.toUpperCase();
+  const matchedTerms: string[] = [];
+  if (location.includes('จัดสรร')) matchedTerms.push('จัดสรร');
+  if (location.includes('หมู่บ้าน')) matchedTerms.push('หมู่บ้าน');
+  if (location.includes('โครงการ')) matchedTerms.push('โครงการ');
+  if (location.includes('สถานีอัดประจุ')) matchedTerms.push('สถานีอัดประจุ');
+  if (location.includes('เช่า')) matchedTerms.push('เช่า');
+  if (location.includes('ค่าย')) matchedTerms.push('ค่าย');
+  if (locUpper.includes('EV')) matchedTerms.push('EV');
+  return matchedTerms;
+}
 
-    if (isExcluded) {
-      const matchedTerms: string[] = [];
-      if (tr.location.includes('จัดสรร')) matchedTerms.push('จัดสรร');
-      if (tr.location.includes('หมู่บ้าน')) matchedTerms.push('หมู่บ้าน');
-      if (tr.location.includes('โครงการ')) matchedTerms.push('โครงการ');
-      if (tr.location.includes('สถานีอัดประจุ')) matchedTerms.push('สถานีอัดประจุ');
-      if (locUpper.includes('EV')) matchedTerms.push('EV');
-      return {
-        isEligible: false,
-        currentKva: tr.ratedKva,
-        recommendedKva: null,
-        newLoadPct: null,
-        currentLoadKva: null,
-        reason: `ไม่นำมาคำนวณในระบบ: สถานที่ติดตั้งมีคำว่า "${matchedTerms.join(' / ')}" (${tr.location}) ได้รับการยกเว้น`
-      };
-    }
+export function isExcludedLocation(location?: string): boolean {
+  return getMatchedExcludedLocationTerms(location).length > 0;
+}
+
+export function evaluateTransformerRightsizing(tr: TransformerRecord, maxNewLoadPct = 50): RightsizingEvaluation {
+  // เงื่อนไขยกเว้น: ไม่เอาหม้อแปลงที่สถานที่ติดตั้ง มีคำว่า "จัดสรร", "หมู่บ้าน", "โครงการ", "สถานีอัดประจุ", "เช่า", "ค่าย" หรือ "EV" เข้ามาคำนวณในระบบนี้
+  const matchedTerms = getMatchedExcludedLocationTerms(tr.location);
+  if (matchedTerms.length > 0) {
+    return {
+      isEligible: false,
+      currentKva: tr.ratedKva,
+      recommendedKva: null,
+      newLoadPct: null,
+      currentLoadKva: null,
+      reason: `ไม่นำมาคำนวณในระบบ: สถานที่ติดตั้งมีคำว่า "${matchedTerms.join(' / ')}" (${tr.location}) ได้รับการยกเว้น`
+    };
   }
 
   const targetRatings = [100, 160, 250];

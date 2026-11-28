@@ -1,4 +1,4 @@
-import { TransformerRecord, formatPeaTransformerCode, PEA_OFFICES } from '../data/mockTransformers';
+import { TransformerRecord, formatPeaTransformerCode, PEA_OFFICES, getHub13ForOffice, isExcludedLocation as checkExcludedLocation } from '../data/mockTransformers';
 
 export const TARGET_SPREADSHEET_ID = '1dKqK6soiSHHnaqemJbr8GCHCv7or4Ro8Htess1g-ovw';
 
@@ -148,6 +148,14 @@ export function parseSheetDataToTransformers(
     if (foundOffice !== -1) {
       colOfficeIndex = foundOffice;
     }
+  }
+
+  // Column AJ is index 35: กฟฟ.13 จุดรวมงาน (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AJ)
+  const COL_AJ_INDEX = 35;
+  let colHub13Index = COL_AJ_INDEX;
+  if (header.length <= COL_AJ_INDEX) {
+    const foundHub = header.findIndex(c => /13.*จุดรวม|จุดรวมงาน/i.test(c));
+    colHub13Index = foundHub !== -1 ? foundHub : -1;
   }
 
   // Column E is index 4: ข้อมูลปีปัจจุบัน (%) [ตั้งต้น] (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ E)
@@ -361,19 +369,30 @@ export function parseSheetDataToTransformers(
     // Feeder
     const feeder = (colFeederIndex !== -1 && colFeederIndex < row.length && row[colFeederIndex]) ? String(row[colFeederIndex]).trim() : `F-${(i % 5) + 1}`;
 
-    // ไม่เอาหม้อแปลงที่สถานที่ติดตั้ง มีคำว่า จัดสรร, หมู่บ้าน, โครงการ, สถานีอัดประจุ หรือ EV เข้ามาคำนวณในระบบนี้
-    const locUpper = location.toUpperCase();
-    const isExcludedLocation = location.includes('จัดสรร') || location.includes('หมู่บ้าน') || location.includes('โครงการ') || location.includes('สถานีอัดประจุ') || locUpper.includes('EV');
+    // ไม่เอาหม้อแปลงที่สถานที่ติดตั้ง มีคำว่า จัดสรร, หมู่บ้าน, โครงการ, สถานีอัดประจุ, เช่า, ค่าย หรือ EV เข้ามาคำนวณในระบบนี้
+    const isExcludedLocation = checkExcludedLocation(location);
     const isEligible = !isExcludedLocation && (y2 < 30 && y1 < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal));
 
     // AH is index 33, AI is index 34
     const lat = row.length > 33 ? Number(row[33]) : undefined;
     const lng = row.length > 34 ? Number(row[34]) : undefined;
 
+    // Column AJ is index 35: กฟฟ.13 จุดรวมงาน
+    let hubOffice = '';
+    if (row.length > COL_AJ_INDEX && row[COL_AJ_INDEX] !== undefined && String(row[COL_AJ_INDEX]).trim()) {
+      hubOffice = String(row[COL_AJ_INDEX]).replace(/^"|"$/g, '').trim();
+    } else if (colHub13Index !== -1 && colHub13Index < row.length && row[colHub13Index] !== undefined && String(row[colHub13Index]).trim()) {
+      hubOffice = String(row[colHub13Index]).replace(/^"|"$/g, '').trim();
+    }
+    if (!hubOffice) {
+      hubOffice = getHub13ForOffice(office);
+    }
+
     parsedTransformers.push({
       id: `tr_${i}_${Date.now()}`,
       trCode,
       feaOffice: office,
+      hubOffice,
       feeder,
       ratedKva: [50, 100, 160, 250, 315, 400, 500].includes(kvaVal) ? kvaVal : (kvaVal > 0 ? kvaVal : 100),
       year1LoadPct: y2, // ข้อมูล 2 ปีก่อน

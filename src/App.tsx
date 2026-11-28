@@ -34,7 +34,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
-import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode } from './data/mockTransformers';
+import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation } from './data/mockTransformers';
 import { exportTransformersToExcel, exportTRMatchingToExcel } from './utils/exportExcel';
 import { parseCsvRows } from './utils/csvParser';
 import { 
@@ -460,37 +460,23 @@ export default function App() {
     return stats.eligibleList.slice(start, start + ALERT_ITEMS_PER_PAGE);
   }, [stats.eligibleList, alertPage]);
 
-  // States for TR Matching dynamic threshold limit (<40%, <50%, <60%)
-  const [matchMaxLoadThreshold, setMatchMaxLoadThreshold] = useState<number>(50);
+  // State for TR Matching tier view filter
+  const [matchTierFilter, setMatchTierFilter] = useState<'all' | 'office34' | 'hub13'>('all');
 
-  // Helper function to verify if new load percentage falls into the selected threshold range
-  // - 60: 50% - 60%
-  // - 50: 40% - 49.99%
-  // - 40: 30% - 39.99%
-  const isInMatchLoadRange = (loadPct: number, threshold: number): boolean => {
-    if (threshold === 60) {
-      return loadPct >= 50 && loadPct <= 60;
-    }
-    if (threshold === 50) {
-      return loadPct >= 40 && loadPct < 50;
-    }
-    if (threshold === 40) {
-      return loadPct >= 30 && loadPct < 40;
-    }
-    return loadPct <= threshold;
+  // Helper function to verify if new load percentage falls within 30% - 50%
+  const isInMatchLoadRange = (loadPct: number): boolean => {
+    return loadPct >= 30 && loadPct <= 50;
   };
 
-  // Compute TR Matching pairs: matching eligible rightsizing transformers with overloaded transformers (>80% load) in the same office
-  // Conditions:
-  // 1. targetTr.ratedKva MUST equal sourceEval.recommendedKva (พิกัดเดิมของปลายทางตรงกับพิกัดที่แนะนำของต้นทาง)
-  // 2. เมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่อง ต้องอยู่ในช่วงที่เลือก:
-  //    - ปุ่ม <60%: ช่วง 50 - 60%
-  //    - ปุ่ม <50%: ช่วง 40 - 49.99%
-  //    - ปุ่ม <40%: ช่วง 30 - 39.99%
-  // 3. จัดลำดับเลือกหม้อแปลงปลายทางที่มีระยะห่างใกล้สุดเป็นอันดับแรก
+  // Compute TR Matching pairs (Two-Tier, No Duplicates):
+  // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน
+  // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือไปจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน (คอลัมน์ AJ)
+  // โดยหม้อแปลงต้นทางและปลายทางต้องไม่ซ้ำกัน
   const trMatches = useMemo(() => {
     const matches: {
       office: string;
+      hubOffice: string;
+      matchTier: 'office34' | 'hub13';
       sourceTr: TransformerRecord;
       sourceEval: any;
       targetTr: TransformerRecord;
@@ -498,19 +484,18 @@ export default function App() {
       distanceKm: number | null;
     }[] = [];
 
-    const officeMap = new Map<string, { eligible: { tr: TransformerRecord; evalRes: any }[]; overloaded: TransformerRecord[] }>();
+    const eligibleList: { tr: TransformerRecord; evalRes: any; hub: string }[] = [];
+    const overloadedList: { tr: TransformerRecord; hub: string }[] = [];
 
     transformers.forEach(tr => {
-      const evalRes = evaluateTransformerRightsizing(tr, matchMaxLoadThreshold);
-      if (!officeMap.has(tr.feaOffice)) {
-        officeMap.set(tr.feaOffice, { eligible: [], overloaded: [] });
-      }
-      const entry = officeMap.get(tr.feaOffice)!;
-      if (evalRes.isEligible && isInMatchLoadRange(evalRes.newLoadPct ?? 100, matchMaxLoadThreshold)) {
-        entry.eligible.push({ tr, evalRes });
+      const evalRes = evaluateTransformerRightsizing(tr);
+      const hub = tr.hubOffice?.trim() || getHub13ForOffice(tr.feaOffice);
+
+      if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
+        eligibleList.push({ tr, evalRes, hub });
       }
       if (tr.year3LoadPct > 80) {
-        entry.overloaded.push(tr);
+        overloadedList.push({ tr, hub });
       }
     });
 
@@ -530,70 +515,92 @@ export default function App() {
       return Number(d.toFixed(2));
     };
 
-    officeMap.forEach((data, office) => {
-      const usedTargetIds = new Set<string>();
+    const usedSourceIds = new Set<string>();
+    const usedTargetIds = new Set<string>();
 
-      data.eligible.forEach(({ tr: sourceTr, evalRes: sourceEval }) => {
-        const recommendedKva = sourceEval.recommendedKva;
-        if (!recommendedKva) return;
+    const findBestMatchForSource = (
+      sourceTr: TransformerRecord,
+      sourceEval: any,
+      sourceHub: string,
+      tier: 'office34' | 'hub13'
+    ) => {
+      const recommendedKva = sourceEval.recommendedKva;
+      if (!recommendedKva) return null;
 
-        // Filter and map candidate target transformers matching criteria:
-        // 1. targetTr.ratedKva === recommendedKva
-        // 2. not used yet
-        // 3. targetTr.id !== sourceTr.id
-        // 4. when paired, % new load of target machine falls into matchMaxLoadThreshold range
-        const candidates = data.overloaded
-          .filter(t => {
-            if (t.ratedKva !== recommendedKva) return false;
-            if (usedTargetIds.has(t.id)) return false;
-            if (t.id === sourceTr.id) return false;
+      const candidates = overloadedList
+        .filter(({ tr: t, hub: tHub }) => {
+          if (usedTargetIds.has(t.id)) return false;
+          if (t.id === sourceTr.id) return false;
+          if (t.ratedKva !== recommendedKva) return false;
 
-            const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
-            const newTargetLoad = (targetActualKva / sourceTr.ratedKva) * 100;
-            return isInMatchLoadRange(newTargetLoad, matchMaxLoadThreshold);
-          })
-          .map(t => {
-            const dist = calculateDistanceKm(
-              (sourceTr as any).latitude,
-              (sourceTr as any).longitude,
-              (t as any).latitude,
-              (t as any).longitude
-            );
-            return {
-              targetTr: t,
-              dist: dist !== null ? dist : Infinity
-            };
-          });
-
-        // Sort candidate target transformers by shortest distance first, then highest load %
-        candidates.sort((a, b) => {
-          if (a.dist !== b.dist) {
-            return a.dist - b.dist; // Closest distance first
+          if (tier === 'office34') {
+            if (t.feaOffice !== sourceTr.feaOffice) return false;
+          } else {
+            if (tHub !== sourceHub) return false;
           }
-          return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct; // Highest load % tie breaker
+
+          const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
+          const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
+          return isInMatchLoadRange(newTargetLoadPct);
+        })
+        .map(({ tr: t }) => {
+          const dist = calculateDistanceKm(
+            (sourceTr as any).latitude,
+            (sourceTr as any).longitude,
+            (t as any).latitude,
+            (t as any).longitude
+          );
+          return {
+            targetTr: t,
+            dist: dist !== null ? dist : Infinity
+          };
         });
 
-        if (candidates.length > 0) {
-          const matchedTarget = candidates[0].targetTr;
-          usedTargetIds.add(matchedTarget.id);
-          const targetActualKva = (matchedTarget.year3LoadPct / 100) * matchedTarget.ratedKva;
-          const targetNewLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-          const distanceKm = candidates[0].dist !== Infinity ? candidates[0].dist : null;
-
-          matches.push({
-            office,
-            sourceTr,
-            sourceEval,
-            targetTr: matchedTarget,
-            targetNewLoadPct,
-            distanceKm
-          });
+      candidates.sort((a, b) => {
+        if (a.dist !== b.dist) {
+          return a.dist - b.dist; // Closest distance first
         }
+        return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct; // Highest load % tie breaker
       });
+
+      if (candidates.length === 0) return null;
+
+      const matchedTarget = candidates[0].targetTr;
+      usedSourceIds.add(sourceTr.id);
+      usedTargetIds.add(matchedTarget.id);
+
+      const targetActualKva = (matchedTarget.year3LoadPct / 100) * matchedTarget.ratedKva;
+      const targetNewLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
+      const distanceKm = candidates[0].dist !== Infinity ? candidates[0].dist : null;
+
+      return {
+        office: sourceTr.feaOffice,
+        hubOffice: sourceHub,
+        matchTier: tier,
+        sourceTr,
+        sourceEval,
+        targetTr: matchedTarget,
+        targetNewLoadPct,
+        distanceKm
+      };
+    };
+
+    // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน
+    eligibleList.forEach(({ tr: sourceTr, evalRes: sourceEval, hub }) => {
+      if (usedSourceIds.has(sourceTr.id)) return;
+      const match = findBestMatchForSource(sourceTr, sourceEval, hub, 'office34');
+      if (match) matches.push(match);
+    });
+
+    // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือมาจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน
+    eligibleList.forEach(({ tr: sourceTr, evalRes: sourceEval, hub }) => {
+      if (usedSourceIds.has(sourceTr.id)) return;
+      const match = findBestMatchForSource(sourceTr, sourceEval, hub, 'hub13');
+      if (match) matches.push(match);
     });
 
     return matches;
-  }, [transformers, matchMaxLoadThreshold]);
+  }, [transformers]);
 
   // Breakdown of TR matches by rating
   const matchStatsByRating = useMemo(() => {
@@ -637,16 +644,42 @@ export default function App() {
     return list;
   }, [peaOffices, transformers]);
 
+  // Unique กฟฟ.13 จุดรวมงาน list (from Column AJ)
+  const hubOffices13 = useMemo(() => {
+    const set = new Set<string>();
+    transformers.forEach(t => {
+      const h = t.hubOffice?.trim() || getHub13ForOffice(t.feaOffice);
+      if (h) set.add(h);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [transformers]);
+
   // States for TR Matching Search & Filter
   const [matchSearchQuery, setMatchSearchQuery] = useState<string>('');
+  const [matchHub, setMatchHub] = useState<string>('all');
   const [matchOffice, setMatchOffice] = useState<string>('all');
   const [matchRating, setMatchRating] = useState<string>('all');
   const [matchPage, setMatchPage] = useState<number>(1);
   const MATCH_ITEMS_PER_PAGE = 20;
 
+  // Offices available under selected hub (if matchHub !== 'all')
+  const matchOfficeOptions = useMemo(() => {
+    if (matchHub === 'all') return peaOffices;
+    const officesInHub = new Set<string>();
+    transformers.forEach(t => {
+      const h = t.hubOffice?.trim() || getHub13ForOffice(t.feaOffice);
+      if (h === matchHub && t.feaOffice) {
+        officesInHub.add(t.feaOffice);
+      }
+    });
+    return peaOffices.filter(off => officesInHub.has(off) || getHub13ForOffice(off) === matchHub);
+  }, [peaOffices, transformers, matchHub]);
+
   const filteredMatches = useMemo(() => {
-    return trMatches.filter(({ office, sourceTr, targetTr }) => {
-      if (matchOffice !== 'all' && office !== matchOffice) return false;
+    return trMatches.filter(({ office, hubOffice, matchTier, sourceTr, targetTr }) => {
+      if (matchTierFilter !== 'all' && matchTier !== matchTierFilter) return false;
+      if (matchHub !== 'all' && hubOffice !== matchHub) return false;
+      if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return false;
       if (matchRating !== 'all') {
         const r = Number(matchRating);
         if (sourceTr.ratedKva !== r && targetTr.ratedKva !== r) return false;
@@ -655,12 +688,23 @@ export default function App() {
         const q = matchSearchQuery.toLowerCase().trim();
         const matchSourceCode = sourceTr.trCode.toLowerCase().includes(q);
         const matchTargetCode = targetTr.trCode.toLowerCase().includes(q);
-        const matchOfficeName = office.toLowerCase().includes(q);
-        if (!matchSourceCode && !matchTargetCode && !matchOfficeName) return false;
+        const matchOfficeName = office.toLowerCase().includes(q) || targetTr.feaOffice.toLowerCase().includes(q);
+        const matchHubName = hubOffice.toLowerCase().includes(q);
+        if (!matchSourceCode && !matchTargetCode && !matchOfficeName && !matchHubName) return false;
       }
       return true;
     });
-  }, [trMatches, matchOffice, matchRating, matchSearchQuery]);
+  }, [trMatches, matchTierFilter, matchHub, matchOffice, matchRating, matchSearchQuery]);
+
+  const matchTierCounts = useMemo(() => {
+    let office34 = 0;
+    let hub13 = 0;
+    trMatches.forEach(m => {
+      if (m.matchTier === 'office34') office34++;
+      else hub13++;
+    });
+    return { office34, hub13, total: trMatches.length };
+  }, [trMatches]);
 
   const totalMatchPages = Math.ceil(filteredMatches.length / MATCH_ITEMS_PER_PAGE) || 1;
   const paginatedMatches = useMemo(() => {
@@ -670,7 +714,7 @@ export default function App() {
 
   useEffect(() => {
     setMatchPage(1);
-  }, [matchSearchQuery, matchOffice, matchRating, matchMaxLoadThreshold]);
+  }, [matchSearchQuery, matchTierFilter, matchHub, matchOffice, matchRating]);
 
   useEffect(() => {
     setDbPage(1);
@@ -793,6 +837,14 @@ export default function App() {
       if (foundOfficeIdx !== -1) {
         colOfficeIndex = foundOfficeIdx;
       }
+    }
+
+    // Column AJ is index 35: กฟฟ.13 จุดรวมงาน (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AJ)
+    const COL_AJ_INDEX = 35;
+    let colHub13Index = COL_AJ_INDEX;
+    if (headerCols.length <= COL_AJ_INDEX) {
+      const foundHubIdx = headerCols.findIndex(c => /13.*จุดรวม|จุดรวมงาน/i.test(c));
+      colHub13Index = foundHubIdx !== -1 ? foundHubIdx : -1;
     }
 
     // Column E is index 4: ข้อมูลปีปัจจุบัน (%) [ตั้งต้น] (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ E)
@@ -935,10 +987,22 @@ export default function App() {
       const lat = cols.length > 33 ? Number(cols[33]) : undefined;
       const lng = cols.length > 34 ? Number(cols[34]) : undefined;
 
+      // Column AJ is index 35: กฟฟ.13 จุดรวมงาน
+      let cleanHub13 = '';
+      if (cols.length > COL_AJ_INDEX && cols[COL_AJ_INDEX] !== undefined && cols[COL_AJ_INDEX].trim() !== '') {
+        cleanHub13 = cols[COL_AJ_INDEX].replace(/^"|"$/g, '').trim();
+      } else if (colHub13Index !== -1 && colHub13Index < cols.length && cols[colHub13Index] && cols[colHub13Index].trim() !== '') {
+        cleanHub13 = cols[colHub13Index].replace(/^"|"$/g, '').trim();
+      }
+      if (!cleanHub13) {
+        cleanHub13 = getHub13ForOffice(cleanOffice);
+      }
+
       parsedTransformers.push({
         id: `row_${i}_${Date.now()}`,
         trCode, // PEA หม้อแปลง จากคอลัมน์ A (ข้อมูลตั้งต้น)
         feaOffice: cleanOffice, // กฟฟ. (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AG)
+        hubOffice: cleanHub13, // กฟฟ.13 จุดรวมงาน (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AJ)
         feeder: (colFeederIndex !== -1 && colFeederIndex < cols.length && cols[colFeederIndex]) ? cols[colFeederIndex].trim() : `F-${(i % 5) + 1}`,
         ratedKva: [50, 100, 160, 250, 315, 400, 500].includes(kvaVal) ? kvaVal : (kvaVal > 0 ? kvaVal : 100),
         year1LoadPct: y2Ago, // ข้อมูล 2 ปีก่อน (วิเคราะห์ย้อนหลัง 2 ปี)
@@ -948,7 +1012,7 @@ export default function App() {
         latitude: !isNaN(lat!) ? lat : undefined,
         longitude: !isNaN(lng!) ? lng : undefined,
         installationDate: '2022-01-01',
-        status: (!locationVal.includes('จัดสรร') && !locationVal.includes('หมู่บ้าน') && !locationVal.includes('โครงการ') && !locationVal.includes('สถานีอัดประจุ') && !locationVal.toUpperCase().includes('EV') && y2Ago < 30 && y1Ago < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal)) ? 'Target Rightsizing' : 'Normal'
+        status: (!isExcludedLocation(locationVal) && y2Ago < 30 && y1Ago < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal)) ? 'Target Rightsizing' : 'Normal'
       });
     }
 
@@ -1164,6 +1228,7 @@ export default function App() {
       id: `tr_custom_${Date.now()}`,
       trCode: formattedCode,
       feaOffice: newTr.feaOffice,
+      hubOffice: getHub13ForOffice(newTr.feaOffice),
       feeder: newTr.feeder,
       ratedKva: Number(newTr.ratedKva),
       year1LoadPct: Number(newTr.year1LoadPct),
@@ -1404,7 +1469,7 @@ export default function App() {
                   <li><strong>การวิเคราะห์ย้อนกลับไป 2 ปี:</strong> ตรวจสอบประวัติโหลด 3 ปีติดต่อกัน (โหลด 2 ปีก่อน, โหลด 1 ปีก่อน, โหลดปีปัจจุบัน) ต้อง &lt; 30% ทั้งหมด</li>
                   <li>เมื่อลดขนาดแล้ว % โหลดใหม่ต้องน้อยกว่า 50%</li>
                   <li><strong>พิกัดหม้อแปลงเป้าหมาย:</strong> 100 kVA, 160 kVA, และ 250 kVA</li>
-                  <li><strong>เงื่อนไขยกเว้นสถานที่ติดตั้ง:</strong> ไม่นำหม้อแปลงที่สถานที่ติดตั้งมีคำว่า <strong>"จัดสรร"</strong>, <strong>"หมู่บ้าน"</strong>, <strong>"โครงการ"</strong>, <strong>"สถานีอัดประจุ"</strong> หรือ <strong>"EV"</strong> เข้ามาคำนวณในระบบนี้</li>
+                  <li><strong>เงื่อนไขยกเว้นสถานที่ติดตั้ง:</strong> ไม่นำหม้อแปลงที่สถานที่ติดตั้งมีคำว่า <strong>"จัดสรร"</strong>, <strong>"หมู่บ้าน"</strong>, <strong>"โครงการ"</strong>, <strong>"สถานีอัดประจุ"</strong>, <strong>"เช่า"</strong>, <strong>"ค่าย"</strong> หรือ <strong>"EV"</strong> เข้ามาคำนวณในระบบนี้</li>
                 </ul>
               </div>
               <div className="flex flex-col sm:flex-row gap-3 shrink-0">
@@ -1517,7 +1582,7 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-bold text-slate-900">หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing Targets)</h2>
                 <p className="text-xs text-slate-500">
-                  เงื่อนไข: % โหลด &lt; 30% ติดต่อกัน 3 ปี, เมื่อลดขนาดแล้ว % โหลดใหม่ต้องน้อยกว่า 50%, และ<strong>ไม่เอาหม้อแปลงที่สถานที่ติดตั้งมีคำว่า "จัดสรร", "หมู่บ้าน", "โครงการ", "สถานีอัดประจุ" หรือ "EV"</strong> เข้ามาคำนวณในระบบนี้
+                  เงื่อนไข: % โหลด &lt; 30% ติดต่อกัน 3 ปี, เมื่อลดขนาดแล้ว % โหลดใหม่ต้องน้อยกว่า 50%, และ<strong>ไม่เอาหม้อแปลงที่สถานที่ติดตั้งมีคำว่า "จัดสรร", "หมู่บ้าน", "โครงการ", "สถานีอัดประจุ", "เช่า", "ค่าย" หรือ "EV"</strong> เข้ามาคำนวณในระบบนี้
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5 mt-3">
                   <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-100 text-slate-800 border border-slate-200 shadow-2xs">
@@ -2067,97 +2132,157 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-bold text-slate-900">การจับคู่หม้อแปลงเข้าเกณฑ์ลดขนาดกับหม้อแปลงโหลดเกิน (&gt;80%)</h2>
                 <p className="text-xs text-slate-500">
-                  นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% ภายในสังกัด กฟฟ. เดียวกัน โดยคัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
-                  <span className="font-bold text-indigo-700 font-mono">
-                    {matchMaxLoadThreshold === 60 && '50 - 60%'}
-                    {matchMaxLoadThreshold === 50 && '40 - 49.99%'}
-                    {matchMaxLoadThreshold === 40 && '30 - 39.99%'}
-                  </span>
+                  นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% โดย
+                  <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
+                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน (คอลัมน์ AJ) เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
+                  <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
                 </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
+                <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                  1. กฟฟ. เดียวกัน: <strong className="font-mono">{matchTierCounts.office34.toLocaleString()}</strong> คู่
+                </span>
+                <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold">
+                  2. กฟฟ.13 จุดรวมงาน: <strong className="font-mono">{matchTierCounts.hub13.toLocaleString()}</strong> คู่
+                </span>
               </div>
             </div>
 
-            <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto flex-1">
-                <div className="relative flex-1 sm:w-64 max-w-xs">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    placeholder="ค้นหา PEA หม้อแปลง (ต้นทาง/ปลายทาง), กฟฟ...."
-                    value={matchSearchQuery}
-                    onChange={(e) => setMatchSearchQuery(e.target.value)}
-                    className="w-full pl-9 pr-4 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
+            <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-4">
+              {/* Row 1: Search, Matching Tier Tabs, Result Count & Export */}
+              <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
+                  <div className="relative w-full sm:w-72 shrink-0">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., จุดรวมงาน..."
+                      value={matchSearchQuery}
+                      onChange={(e) => setMatchSearchQuery(e.target.value)}
+                      className="w-full h-9 pl-9 pr-4 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:border-indigo-500 transition-colors"
+                    />
+                  </div>
 
-                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                  <span className="text-[11px] font-semibold text-slate-600 px-1.5">เกณฑ์ % โหลดใหม่:</span>
-                  {[
-                    { val: 60, label: '< 60%' },
-                    { val: 50, label: '< 50%' },
-                    { val: 40, label: '< 40%' }
-                  ].map((item) => (
+                  <div className="inline-flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 w-fit">
+                    <span className="text-[11px] font-semibold text-slate-500 px-2">ลำดับจับคู่:</span>
                     <button
-                      key={item.val}
-                      onClick={() => setMatchMaxLoadThreshold(item.val)}
+                      onClick={() => setMatchTierFilter('all')}
                       className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
-                        matchMaxLoadThreshold === item.val
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200'
+                        matchTierFilter === 'all'
+                          ? 'bg-slate-800 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
                       }`}
                     >
-                      {item.label}
+                      ทั้งหมด ({matchTierCounts.total})
                     </button>
-                  ))}
+                    <button
+                      onClick={() => setMatchTierFilter('office34')}
+                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                        matchTierFilter === 'office34'
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      1. กฟฟ. เดียวกัน ({matchTierCounts.office34})
+                    </button>
+                    <button
+                      onClick={() => setMatchTierFilter('hub13')}
+                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                        matchTierFilter === 'hub13'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      2. กฟฟ.13 จุดรวมงาน ({matchTierCounts.hub13})
+                    </button>
+                  </div>
                 </div>
 
-                <select
-                  value={matchOffice}
-                  onChange={(e) => setMatchOffice(e.target.value)}
-                  className="py-1.5 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="all">ทุก กฟฟ. (34 กฟฟ.)</option>
-                  {peaOffices.map(off => (
-                    <option key={off} value={off}>{off}</option>
-                  ))}
-                </select>
+                <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                  <div className="text-xs text-slate-500 font-medium whitespace-nowrap bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200/80">
+                    พบ <strong className="text-indigo-700 font-mono">{filteredMatches.length.toLocaleString()}</strong> จากทั้งหมด <span className="font-mono">{trMatches.length.toLocaleString()}</span> คู่
+                  </div>
+                  <button
+                    onClick={() => exportTRMatchingToExcel(filteredMatches)}
+                    className="inline-flex items-center gap-2 h-9 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-xs transition-all cursor-pointer shrink-0"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>ส่งออกข้อมูล (Excel)</span>
+                  </button>
+                </div>
+              </div>
 
-                <select
-                  value={matchRating}
-                  onChange={(e) => setMatchRating(e.target.value)}
-                  className="py-1.5 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="all">ทุกพิกัด kVA</option>
-                  <option value="50">พิกัด 50 kVA</option>
-                  <option value="100">พิกัด 100 kVA</option>
-                  <option value="160">พิกัด 160 kVA</option>
-                  <option value="250">พิกัด 250 kVA</option>
-                </select>
+              {/* Row 2: Labeled Dropdown Filters Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 pt-3.5 border-t border-slate-100 items-end">
+                <div className="lg:col-span-4 space-y-1">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    กฟฟ.13 จุดรวมงาน (คอลัมน์ AJ)
+                  </label>
+                  <select
+                    value={matchHub}
+                    onChange={(e) => {
+                      setMatchHub(e.target.value);
+                      setMatchOffice('all');
+                    }}
+                    className="w-full h-9 px-3 text-xs border border-indigo-200 rounded-lg bg-indigo-50/40 text-indigo-900 font-semibold focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">ทุก กฟฟ.13 จุดรวมงาน ({hubOffices13.length} จุดรวมงาน)</option>
+                    {hubOffices13.map(hub => (
+                      <option key={hub} value={hub}>{hub}</option>
+                    ))}
+                  </select>
+                </div>
 
-                {(matchSearchQuery || matchOffice !== 'all' || matchRating !== 'all' || matchMaxLoadThreshold !== 50) && (
+                <div className="lg:col-span-4 space-y-1">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    สังกัด กฟฟ. (34 กฟฟ.)
+                  </label>
+                  <select
+                    value={matchOffice}
+                    onChange={(e) => setMatchOffice(e.target.value)}
+                    className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">
+                      {matchHub === 'all' ? 'ทุก กฟฟ. (34 กฟฟ.)' : `ทุก กฟฟ. ใน ${matchHub}`}
+                    </option>
+                    {matchOfficeOptions.map(off => (
+                      <option key={off} value={off}>{off}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="lg:col-span-2 space-y-1">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    พิกัดหม้อแปลงต้นทาง
+                  </label>
+                  <select
+                    value={matchRating}
+                    onChange={(e) => setMatchRating(e.target.value)}
+                    className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">ทุกพิกัด kVA</option>
+                    <option value="50">พิกัด 50 kVA</option>
+                    <option value="100">พิกัด 100 kVA</option>
+                    <option value="160">พิกัด 160 kVA</option>
+                    <option value="250">พิกัด 250 kVA</option>
+                  </select>
+                </div>
+
+                <div className="lg:col-span-2">
                   <button
                     onClick={() => {
                       setMatchSearchQuery('');
+                      setMatchTierFilter('all');
+                      setMatchHub('all');
                       setMatchOffice('all');
                       setMatchRating('all');
-                      setMatchMaxLoadThreshold(50);
                     }}
-                    className="text-xs text-rose-600 hover:text-rose-700 font-medium cursor-pointer"
+                    disabled={!matchSearchQuery && matchTierFilter === 'all' && matchHub === 'all' && matchOffice === 'all' && matchRating === 'all'}
+                    className="w-full h-9 px-3 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-600 hover:bg-rose-100 disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
                   >
                     ล้างตัวกรอง
                   </button>
-                )}
-                <button
-                  onClick={() => exportTRMatchingToExcel(filteredMatches)}
-                  className="inline-flex items-center gap-2 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>ส่งออกข้อมูล (Excel)</span>
-                </button>
-              </div>
-
-              <div className="text-xs text-slate-500 font-medium">
-                พบ <strong className="text-indigo-700 font-mono">{filteredMatches.length.toLocaleString()}</strong> จากทั้งหมด {trMatches.length.toLocaleString()} คู่
+                </div>
               </div>
             </div>
 
@@ -2167,7 +2292,7 @@ export default function App() {
                   <thead>
                     <tr className="bg-slate-100 text-slate-700 text-xs font-bold tracking-wider border-b border-slate-200">
                       <th className="py-2.5 px-3 text-center w-12">ที่</th>
-                      <th className="py-2.5 px-3 text-left whitespace-nowrap">สังกัด กฟฟ.</th>
+                      <th className="py-2.5 px-3 text-left whitespace-nowrap">สังกัด กฟฟ. / จุดรวมงาน</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
                         หม้อแปลงต้นทาง<br />(ลดขนาด / Rightsizing)
                       </th>
@@ -2190,12 +2315,32 @@ export default function App() {
                         </td>
                       </tr>
                     ) : (
-                      paginatedMatches.map(({ office, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm }, idx) => (
+                      paginatedMatches.map(({ office, hubOffice, matchTier, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm }, idx) => (
                         <tr key={`${sourceTr.id}_${targetTr.id}`} className="hover:bg-slate-50 transition-colors">
                           <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
                             {(matchPage - 1) * MATCH_ITEMS_PER_PAGE + idx + 1}
                           </td>
-                          <td className="py-3 px-3 font-semibold text-slate-800 text-xs whitespace-nowrap">{office}</td>
+                          <td className="py-3 px-3 text-xs whitespace-nowrap">
+                            <div className="flex flex-col gap-0.5">
+                              <span
+                                className={`inline-flex items-center w-fit px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  matchTier === 'office34'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-indigo-100 text-indigo-800'
+                                }`}
+                              >
+                                {matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
+                              </span>
+                              <div className="font-semibold text-slate-800">
+                                {sourceTr.feaOffice === targetTr.feaOffice
+                                  ? office
+                                  : `${sourceTr.feaOffice} ↔ ${targetTr.feaOffice}`}
+                              </div>
+                              {hubOffice && (
+                                <div className="text-[10px] text-indigo-600 font-medium">จุดรวมงาน: {hubOffice}</div>
+                              )}
+                            </div>
+                          </td>
                           <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
                             <button
                               onClick={() => {
@@ -2220,6 +2365,9 @@ export default function App() {
                               <span>{sourceTr.trCode}</span>
                               <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
                             </button>
+                            {sourceTr.feaOffice !== targetTr.feaOffice && (
+                              <div className="text-[10px] text-emerald-700/80 font-sans font-medium mt-0.5">{sourceTr.feaOffice}</div>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-center font-mono text-xs whitespace-nowrap bg-emerald-50/30">
                             <strong className="text-emerald-600">{sourceTr.ratedKva}</strong> → <strong className="text-rose-600">{sourceEval.recommendedKva}</strong>
@@ -2252,6 +2400,9 @@ export default function App() {
                               <span>{targetTr.trCode}</span>
                               <ExternalLink className="w-3.5 h-3.5 text-rose-500 group-hover:text-rose-800 transition-colors" />
                             </button>
+                            {sourceTr.feaOffice !== targetTr.feaOffice && (
+                              <div className="text-[10px] text-rose-700/80 font-sans font-medium mt-0.5">{targetTr.feaOffice}</div>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-600 whitespace-nowrap bg-rose-50/30">
                             {targetTr.ratedKva}

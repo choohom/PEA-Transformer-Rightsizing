@@ -52,10 +52,13 @@ export function exportTransformersToExcel(transformers: TransformerRecord[], fil
 export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_Report.csv') {
   const headers = [
     'ลำดับ',
-    'สังกัด กฟฟ.',
+    'ลำดับการจับคู่',
+    'กฟฟ.13 จุดรวมงาน (คอลัมน์ AJ)',
+    'สังกัด กฟฟ. ต้นทาง',
     'PEA หม้อแปลง ต้นทาง (Rightsizing)',
     'พิกัดเดิมต้นทาง (kVA)',
     'โหลดปัจจุบันต้นทาง (%)',
+    'สังกัด กฟฟ. ปลายทาง',
     'PEA หม้อแปลง ปลายทาง (โหลดเกิน)',
     'พิกัดเดิมปลายทาง (kVA)',
     'โหลดปัจจุบันปลายทาง (%)',
@@ -64,12 +67,19 @@ export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_
   ];
 
   const rows = matches.map((m, idx) => {
+    const hubName = m.hubOffice || m.sourceTr.hubOffice || m.office;
+    const tierLabel = m.matchTier === 'hub13'
+      ? 'อันดับรอง: ภายใน กฟฟ.13 จุดรวมงาน'
+      : 'อันดับแรก: ภายใน กฟฟ. เดียวกัน';
     return [
       idx + 1,
-      `"${m.office}"`,
+      `"${tierLabel}"`,
+      `"${hubName}"`,
+      `"${m.sourceTr.feaOffice}"`,
       `"${m.sourceTr.trCode}"`,
       m.sourceTr.ratedKva,
       m.sourceTr.year3LoadPct.toFixed(2),
+      `"${m.targetTr.feaOffice}"`,
       `"${m.targetTr.trCode}"`,
       m.targetTr.ratedKva,
       m.targetTr.year3LoadPct.toFixed(2),
