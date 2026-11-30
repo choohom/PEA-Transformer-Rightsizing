@@ -460,7 +460,8 @@ export default function App() {
     return stats.eligibleList.slice(start, start + ALERT_ITEMS_PER_PAGE);
   }, [stats.eligibleList, alertPage]);
 
-  // State for TR Matching tier view filter
+  // States for TR Matching source condition & tier view filter
+  const [matchSourceCondition, setMatchSourceCondition] = useState<'rightsizing' | 'currentUnder30'>('rightsizing');
   const [matchTierFilter, setMatchTierFilter] = useState<'all' | 'office34' | 'hub13'>('all');
 
   // Helper function to verify if new load percentage falls within 30% - 50%
@@ -472,7 +473,10 @@ export default function App() {
   // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน
   // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือไปจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน (คอลัมน์ AJ)
   // โดยหม้อแปลงต้นทางและปลายทางต้องไม่ซ้ำกัน
-  const trMatches = useMemo(() => {
+  const computeTrMatches = (
+    allTransformers: TransformerRecord[],
+    mode: 'rightsizing' | 'currentUnder30'
+  ) => {
     const matches: {
       office: string;
       hubOffice: string;
@@ -487,13 +491,32 @@ export default function App() {
     const eligibleList: { tr: TransformerRecord; evalRes: any; hub: string }[] = [];
     const overloadedList: { tr: TransformerRecord; hub: string }[] = [];
 
-    transformers.forEach(tr => {
-      const evalRes = evaluateTransformerRightsizing(tr);
+    allTransformers.forEach(tr => {
       const hub = tr.hubOffice?.trim() || getHub13ForOffice(tr.feaOffice);
 
-      if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
-        eligibleList.push({ tr, evalRes, hub });
+      if (mode === 'rightsizing') {
+        const evalRes = evaluateTransformerRightsizing(tr);
+        if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
+          eligibleList.push({ tr, evalRes, hub });
+        }
+      } else {
+        if (!isExcludedLocation(tr.location) && tr.year3LoadPct < 30 && tr.ratedKva > 50) {
+          const currentLoadKva = Number(((tr.year3LoadPct / 100) * tr.ratedKva).toFixed(2));
+          eligibleList.push({
+            tr,
+            evalRes: {
+              isEligible: true,
+              currentKva: tr.ratedKva,
+              recommendedKva: null,
+              newLoadPct: null,
+              currentLoadKva,
+              reason: `โหลดปีปัจจุบัน ${tr.year3LoadPct.toFixed(2)}% (< 30%)`
+            },
+            hub
+          });
+        }
       }
+
       if (tr.year3LoadPct > 80) {
         overloadedList.push({ tr, hub });
       }
@@ -524,14 +547,22 @@ export default function App() {
       sourceHub: string,
       tier: 'office34' | 'hub13'
     ) => {
-      const recommendedKva = sourceEval.recommendedKva;
-      if (!recommendedKva) return null;
+      if (mode === 'rightsizing' && !sourceEval.recommendedKva) return null;
+
+      const sourceActualKva = (sourceTr.year3LoadPct / 100) * sourceTr.ratedKva;
 
       const candidates = overloadedList
         .filter(({ tr: t, hub: tHub }) => {
           if (usedTargetIds.has(t.id)) return false;
           if (t.id === sourceTr.id) return false;
-          if (t.ratedKva !== recommendedKva) return false;
+
+          if (mode === 'rightsizing') {
+            if (t.ratedKva !== sourceEval.recommendedKva) return false;
+          } else {
+            if (t.ratedKva >= sourceTr.ratedKva) return false;
+            const newSourceLoadPct = Number(((sourceActualKva / t.ratedKva) * 100).toFixed(2));
+            if (!isInMatchLoadRange(newSourceLoadPct)) return false;
+          }
 
           if (tier === 'office34') {
             if (t.feaOffice !== sourceTr.feaOffice) return false;
@@ -573,12 +604,21 @@ export default function App() {
       const targetNewLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
       const distanceKm = candidates[0].dist !== Infinity ? candidates[0].dist : null;
 
+      const resolvedSourceEval =
+        mode === 'rightsizing'
+          ? sourceEval
+          : {
+              ...sourceEval,
+              recommendedKva: matchedTarget.ratedKva,
+              newLoadPct: Number(((sourceActualKva / matchedTarget.ratedKva) * 100).toFixed(2))
+            };
+
       return {
         office: sourceTr.feaOffice,
         hubOffice: sourceHub,
         matchTier: tier,
         sourceTr,
-        sourceEval,
+        sourceEval: resolvedSourceEval,
         targetTr: matchedTarget,
         targetNewLoadPct,
         distanceKm
@@ -600,20 +640,24 @@ export default function App() {
     });
 
     return matches;
-  }, [transformers]);
+  };
 
-  // Breakdown of TR matches by rating
+  const rightsizingMatches = useMemo(() => computeTrMatches(transformers, 'rightsizing'), [transformers]);
+  const currentUnder30Matches = useMemo(() => computeTrMatches(transformers, 'currentUnder30'), [transformers]);
+  const trMatches = matchSourceCondition === 'rightsizing' ? rightsizingMatches : currentUnder30Matches;
+
+  // Breakdown of TR matches by rating (for Dashboard Rightsizing summary)
   const matchStatsByRating = useMemo(() => {
     let m100 = 0;
     let m160 = 0;
     let m250 = 0;
-    trMatches.forEach(m => {
+    rightsizingMatches.forEach(m => {
       if (m.sourceTr.ratedKva === 100) m100++;
       else if (m.sourceTr.ratedKva === 160) m160++;
       else if (m.sourceTr.ratedKva === 250) m250++;
     });
-    return { m100, m160, m250, total: trMatches.length };
-  }, [trMatches]);
+    return { m100, m160, m250, total: rightsizingMatches.length };
+  }, [rightsizingMatches]);
 
   // Sorted 34 PEA offices by number of eligible transformers descending (มากสุดไปน้อยสุด จากซ้ายไปขวา)
   const sortedPeaOffices = useMemo(() => {
@@ -714,7 +758,7 @@ export default function App() {
 
   useEffect(() => {
     setMatchPage(1);
-  }, [matchSearchQuery, matchTierFilter, matchHub, matchOffice, matchRating]);
+  }, [matchSourceCondition, matchSearchQuery, matchTierFilter, matchHub, matchOffice, matchRating]);
 
   useEffect(() => {
     setDbPage(1);
@@ -1427,7 +1471,7 @@ export default function App() {
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">TR Matching</p>
                   <h3 className="text-2xl font-bold text-indigo-600 mt-1 tabular-nums">
-                    {trMatches.length.toLocaleString()} <span className="text-xs font-normal text-slate-500">คู่</span>
+                    {rightsizingMatches.length.toLocaleString()} <span className="text-xs font-normal text-slate-500">คู่</span>
                   </h3>
                   <p className="text-xs text-slate-600 mt-1.5 font-medium flex flex-wrap items-center gap-x-2">
                     <span>100 kVA: <strong className="text-slate-900 font-mono">{matchStatsByRating.m100.toLocaleString()}</strong></span>
@@ -2128,46 +2172,72 @@ export default function App() {
         {/* ================= TAB 6: TR MATCHING ================= */}
         {activeTab === 'trmatching' && (
           <div className="space-y-6">
-            <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-start justify-between gap-4">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">การจับคู่หม้อแปลงเข้าเกณฑ์ลดขนาดกับหม้อแปลงโหลดเกิน (&gt;80%)</h2>
-                <p className="text-xs text-slate-500">
-                  นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% โดย
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  {matchSourceCondition === 'rightsizing'
+                    ? 'นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) '
+                    : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน '}
+                  ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% โดย
                   <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
                   <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน (คอลัมน์ AJ) เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
                   <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
-                <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
-                  1. กฟฟ. เดียวกัน: <strong className="font-mono">{matchTierCounts.office34.toLocaleString()}</strong> คู่
-                </span>
-                <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold">
-                  2. กฟฟ.13 จุดรวมงาน: <strong className="font-mono">{matchTierCounts.hub13.toLocaleString()}</strong> คู่
-                </span>
-              </div>
+              <button
+                onClick={() => exportTRMatchingToExcel(filteredMatches)}
+                className="inline-flex items-center gap-2 h-9 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-xs transition-all cursor-pointer shrink-0 self-start"
+              >
+                <Download className="w-4 h-4" />
+                <span>ส่งออกข้อมูล (Excel)</span>
+              </button>
             </div>
 
             <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-4">
-              {/* Row 1: Search, Matching Tier Tabs, Result Count & Export */}
-              <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
-                  <div className="relative w-full sm:w-72 shrink-0">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., จุดรวมงาน..."
-                      value={matchSearchQuery}
-                      onChange={(e) => setMatchSearchQuery(e.target.value)}
-                      className="w-full h-9 pl-9 pr-4 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:border-indigo-500 transition-colors"
-                    />
+              {/* Row 1: Primary Matching Conditions (Source Condition & Tier Priority) */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    1. เงื่อนไขหม้อแปลงต้นทาง
+                  </label>
+                  <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                    <button
+                      onClick={() => {
+                        setMatchSourceCondition('rightsizing');
+                        if (!['all', '50', '100', '160', '250'].includes(matchRating)) {
+                          setMatchRating('all');
+                        }
+                      }}
+                      className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
+                        matchSourceCondition === 'rightsizing'
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      เข้าเกณฑ์ Rightsizing ({rightsizingMatches.length.toLocaleString()})
+                    </button>
+                    <button
+                      onClick={() => setMatchSourceCondition('currentUnder30')}
+                      className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
+                        matchSourceCondition === 'currentUnder30'
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      โหลดปีปัจจุบัน &lt; 30% ({currentUnder30Matches.length.toLocaleString()})
+                    </button>
                   </div>
+                </div>
 
-                  <div className="inline-flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 w-fit">
-                    <span className="text-[11px] font-semibold text-slate-500 px-2">ลำดับจับคู่:</span>
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    2. ลำดับการจับคู่
+                  </label>
+                  <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
                     <button
                       onClick={() => setMatchTierFilter('all')}
-                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
                         matchTierFilter === 'all'
                           ? 'bg-slate-800 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
@@ -2177,7 +2247,7 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => setMatchTierFilter('office34')}
-                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
                         matchTierFilter === 'office34'
                           ? 'bg-emerald-600 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
@@ -2187,7 +2257,7 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => setMatchTierFilter('hub13')}
-                      className={`px-2.5 py-1 text-xs font-bold rounded-md transition-all cursor-pointer ${
+                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
                         matchTierFilter === 'hub13'
                           ? 'bg-indigo-600 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
@@ -2197,24 +2267,27 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-
-                <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                  <div className="text-xs text-slate-500 font-medium whitespace-nowrap bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200/80">
-                    พบ <strong className="text-indigo-700 font-mono">{filteredMatches.length.toLocaleString()}</strong> จากทั้งหมด <span className="font-mono">{trMatches.length.toLocaleString()}</span> คู่
-                  </div>
-                  <button
-                    onClick={() => exportTRMatchingToExcel(filteredMatches)}
-                    className="inline-flex items-center gap-2 h-9 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-xs transition-all cursor-pointer shrink-0"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>ส่งออกข้อมูล (Excel)</span>
-                  </button>
-                </div>
               </div>
 
-              {/* Row 2: Labeled Dropdown Filters Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 pt-3.5 border-t border-slate-100 items-end">
+              {/* Row 2: Search & Labeled Dropdown Filters Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 pt-4 border-t border-slate-100 items-end">
                 <div className="lg:col-span-4 space-y-1">
+                  <label className="block text-[11px] font-semibold text-slate-500">
+                    ค้นหาข้อมูลหม้อแปลง
+                  </label>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., จุดรวมงาน..."
+                      value={matchSearchQuery}
+                      onChange={(e) => setMatchSearchQuery(e.target.value)}
+                      className="w-full h-9 pl-9 pr-4 text-xs border border-slate-200 rounded-lg bg-slate-50/50 focus:bg-white focus:outline-none focus:border-indigo-500 transition-colors"
+                    />
+                  </div>
+                </div>
+
+                <div className="lg:col-span-3 space-y-1">
                   <label className="block text-[11px] font-semibold text-slate-500">
                     กฟฟ.13 จุดรวมงาน (คอลัมน์ AJ)
                   </label>
@@ -2233,7 +2306,7 @@ export default function App() {
                   </select>
                 </div>
 
-                <div className="lg:col-span-4 space-y-1">
+                <div className="lg:col-span-3 space-y-1">
                   <label className="block text-[11px] font-semibold text-slate-500">
                     สังกัด กฟฟ. (34 กฟฟ.)
                   </label>
@@ -2265,24 +2338,41 @@ export default function App() {
                     <option value="100">พิกัด 100 kVA</option>
                     <option value="160">พิกัด 160 kVA</option>
                     <option value="250">พิกัด 250 kVA</option>
+                    {matchSourceCondition === 'currentUnder30' && (
+                      <>
+                        <option value="315">พิกัด 315 kVA</option>
+                        <option value="400">พิกัด 400 kVA</option>
+                        <option value="500">พิกัด 500 kVA</option>
+                      </>
+                    )}
                   </select>
                 </div>
+              </div>
 
-                <div className="lg:col-span-2">
-                  <button
-                    onClick={() => {
-                      setMatchSearchQuery('');
-                      setMatchTierFilter('all');
-                      setMatchHub('all');
-                      setMatchOffice('all');
-                      setMatchRating('all');
-                    }}
-                    disabled={!matchSearchQuery && matchTierFilter === 'all' && matchHub === 'all' && matchOffice === 'all' && matchRating === 'all'}
-                    className="w-full h-9 px-3 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-600 hover:bg-rose-100 disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
-                  >
-                    ล้างตัวกรอง
-                  </button>
+              {/* Row 3: Summary Count & Reset Action */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 font-medium">
+                  <span>
+                    แสดงผล <strong className="text-indigo-700 font-mono">{filteredMatches.length.toLocaleString()}</strong> คู่ จากทั้งหมด <span className="font-mono text-slate-700">{trMatches.length.toLocaleString()}</span> คู่
+                  </span>
+                  <span className="text-slate-300">|</span>
+                  <span>
+                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong>
+                  </span>
                 </div>
+                <button
+                  onClick={() => {
+                    setMatchSearchQuery('');
+                    setMatchTierFilter('all');
+                    setMatchHub('all');
+                    setMatchOffice('all');
+                    setMatchRating('all');
+                  }}
+                  disabled={!matchSearchQuery && matchTierFilter === 'all' && matchHub === 'all' && matchOffice === 'all' && matchRating === 'all'}
+                  className="h-8 px-3.5 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-600 hover:bg-rose-100 disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  ล้างตัวกรองทั้งหมด
+                </button>
               </div>
             </div>
 
@@ -2294,7 +2384,7 @@ export default function App() {
                       <th className="py-2.5 px-3 text-center w-12">ที่</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap">สังกัด กฟฟ. / จุดรวมงาน</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
-                        หม้อแปลงต้นทาง<br />(ลดขนาด / Rightsizing)
+                        หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด / Rightsizing)' : '(โหลดปีปัจจุบัน < 30%)'}
                       </th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">พิกัดเดิม / แนะนำ (kVA)</th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">โหลดปัจจุบัน (%)</th>
@@ -2607,7 +2697,7 @@ export default function App() {
       {/* Modal: Transformer Detail & Simulation */}
       {selectedTransformer && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl border border-slate-200 space-y-6">
+          <div className="bg-white rounded-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl border border-slate-200 space-y-6">
             <div className="flex items-center justify-between border-b border-slate-100 pb-4">
               <div>
                 <span className="text-xs font-semibold text-emerald-600 uppercase tracking-wider">รายละเอียดและจำลองการปรับลด</span>
@@ -2623,6 +2713,12 @@ export default function App() {
 
             {(() => {
               const evalRes = evaluateTransformerRightsizing(selectedTransformer);
+              const matchedAsSource = trMatches.find(m => m.sourceTr.id === selectedTransformer.id);
+              const matchedAsTarget = !matchedAsSource ? trMatches.find(m => m.targetTr.id === selectedTransformer.id) : undefined;
+              const matchedPair = matchedAsSource || matchedAsTarget;
+              const isSourceInMatch = Boolean(matchedAsSource);
+              const pairedTr = matchedPair ? (isSourceInMatch ? matchedPair.targetTr : matchedPair.sourceTr) : null;
+
               return (
                 <div className="space-y-4 text-sm">
                   <div className="grid grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
@@ -2648,7 +2744,7 @@ export default function App() {
                         </div>
                       )}
                     </div>
-                    <div>
+                    <div className="col-span-2">
                       <span className="text-xs text-slate-500 block">สถานที่ติดตั้ง</span>
                       <span className="text-slate-900 text-xs">{selectedTransformer.location}</span>
                     </div>
@@ -2703,6 +2799,95 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {matchedPair && pairedTr && (
+                    <div className="p-4 rounded-xl border bg-indigo-50/70 border-indigo-200 text-indigo-950 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-bold text-xs uppercase tracking-wider flex items-center gap-1.5 text-indigo-900">
+                          <Shuffle className="w-4 h-4 text-indigo-600" />
+                          เข้าเกณฑ์ TR Matching (จับคู่สับเปลี่ยนหม้อแปลง)
+                        </h4>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            matchedPair.matchTier === 'office34'
+                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                              : 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                          }`}
+                        >
+                          {matchedPair.matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
+                        </span>
+                      </div>
+
+                      <div className="bg-white/90 rounded-lg p-3 border border-indigo-200/80 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-indigo-100">
+                          <div>
+                            <span className="text-[11px] text-slate-500 block">
+                              {isSourceInMatch
+                                ? 'PEA หม้อแปลงที่จับคู่ด้วย (ปลายทาง โหลดเกิน >80%)'
+                                : 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง Rightsizing)'}
+                            </span>
+                            <button
+                              onClick={() => {
+                                setMapOffice(pairedTr.feaOffice);
+                                setMapRating('all');
+                                setMapSearchQuery(pairedTr.trCode);
+                                const lat = (pairedTr as any).latitude;
+                                const lng = (pairedTr as any).longitude;
+                                if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
+                                  setMapCenter({ lat: Number(lat), lng: Number(lng) });
+                                  setMapZoom(16);
+                                } else {
+                                  setMapCenter({ lat: 6.845, lng: 101.233 });
+                                  setMapZoom(12);
+                                }
+                                setSelectedTransformer(null);
+                                setActiveTab('map');
+                              }}
+                              className="inline-flex items-center gap-1.5 text-sm font-bold font-mono text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer mt-0.5"
+                              title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
+                            >
+                              <span>{pairedTr.trCode}</span>
+                              <ExternalLink className="w-3.5 h-3.5 text-indigo-500" />
+                            </button>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[11px] text-slate-500 block">ระยะห่าง</span>
+                            <strong className="font-mono text-indigo-700">
+                              {matchedPair.distanceKm !== null ? `${matchedPair.distanceKm} km` : '-'}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div>
+                            <span className="text-[11px] text-slate-500 block">สังกัด กฟฟ. หม้อแปลงคู่</span>
+                            <strong className="text-slate-800">{pairedTr.feaOffice}</strong>
+                            {matchedPair.hubOffice && (
+                              <div className="text-[10px] text-indigo-600 font-medium">จุดรวมงาน: {matchedPair.hubOffice}</div>
+                            )}
+                          </div>
+                          <div>
+                            <span className="text-[11px] text-slate-500 block">พิกัดและ % โหลดหลังจับคู่</span>
+                            <div className="font-mono font-bold text-slate-800">
+                              {pairedTr.ratedKva} kVA · เดิม {format2Decimals(pairedTr.year3LoadPct)}% →{' '}
+                              <span className="text-emerald-700">
+                                {format2Decimals(isSourceInMatch ? matchedPair.targetNewLoadPct : matchedPair.sourceEval.newLoadPct)}%
+                              </span>
+                            </div>
+                            {!isSourceInMatch && (
+                              <div className="text-[10px] text-emerald-700 font-medium">
+                                โหลดใหม่ของเครื่องนี้: {format2Decimals(matchedPair.targetNewLoadPct)}%
+                              </div>
+                            )}
+                          </div>
+                          <div className="col-span-2">
+                            <span className="text-[11px] text-slate-500 block">สถานที่ติดตั้งหม้อแปลงที่จับคู่ด้วย</span>
+                            <span className="text-slate-700">{pairedTr.location || '-'}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })()}
