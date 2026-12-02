@@ -34,7 +34,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
-import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation } from './data/mockTransformers';
+import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation, parsePhaseCurrent, hasAllThreePhaseCurrents } from './data/mockTransformers';
 import { exportTransformersToExcel, exportTRMatchingToExcel } from './utils/exportExcel';
 import { parseCsvRows } from './utils/csvParser';
 import { 
@@ -67,6 +67,7 @@ interface MapLibreContainerProps {
   mapOffice: string;
   mapRating: string;
   mapSearchQuery: string;
+  focusedMapTrId?: string | null;
   onSelectTransformer: (tr: TransformerRecord) => void;
 }
 
@@ -77,6 +78,7 @@ function MapLibreContainer({
   mapOffice,
   mapRating,
   mapSearchQuery,
+  focusedMapTrId,
   onSelectTransformer
 }: MapLibreContainerProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -262,9 +264,13 @@ function MapLibreContainer({
         .setPopup(popup)
         .addTo(map);
 
+      if (focusedMapTrId && tr.id === focusedMapTrId) {
+        marker.togglePopup();
+      }
+
       markersRef.current.push(marker);
     });
-  }, [transformers, mapOffice, mapRating, mapSearchQuery, onSelectTransformer]);
+  }, [transformers, mapOffice, mapRating, mapSearchQuery, focusedMapTrId, onSelectTransformer]);
 
   return <div ref={mapContainerRef} style={{ width: '100%', height: '100%' }} className="rounded-xl overflow-hidden shadow-inner border border-slate-200" />;
 }
@@ -415,6 +421,26 @@ export default function App() {
   const [mapRating, setMapRating] = useState<string>('all');
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number }>({ lat: 6.845, lng: 101.233 });
   const [mapZoom, setMapZoom] = useState<number>(9);
+  const [focusedMapTrId, setFocusedMapTrId] = useState<string | null>(null);
+
+  const handleShowTransformerOnMap = (tr: TransformerRecord) => {
+    setMapOffice(tr.feaOffice);
+    setMapRating('all');
+    setMapSearchQuery(tr.trCode);
+    setFocusedMapTrId(tr.id);
+
+    const lat = (tr as any).latitude;
+    const lng = (tr as any).longitude;
+    if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
+      setMapCenter({ lat: Number(lat), lng: Number(lng) });
+      setMapZoom(16);
+    } else {
+      setMapCenter({ lat: 6.845, lng: 101.233 });
+      setMapZoom(12);
+    }
+    setActiveTab('map');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const filteredEligibleList = useMemo(() => {
     return stats.eligibleList.filter(({ tr }) => {
@@ -517,7 +543,7 @@ export default function App() {
         }
       }
 
-      if (tr.year3LoadPct > 80) {
+      if (tr.year3LoadPct > 80 && tr.ratedKva >= 50 && hasAllThreePhaseCurrents(tr)) {
         overloadedList.push({ tr, hub });
       }
     });
@@ -719,6 +745,20 @@ export default function App() {
     return peaOffices.filter(off => officesInHub.has(off) || getHub13ForOffice(off) === matchHub);
   }, [peaOffices, transformers, matchHub]);
 
+  const matchSourceRatingOptions = useMemo(() => {
+    const baseRatings =
+      matchSourceCondition === 'rightsizing'
+        ? [100, 160, 250]
+        : [100, 160, 250, 315, 400, 500];
+    const ratingSet = new Set<number>(baseRatings);
+    trMatches.forEach(({ sourceTr }) => {
+      if (sourceTr.ratedKva > 0) {
+        ratingSet.add(sourceTr.ratedKva);
+      }
+    });
+    return Array.from(ratingSet).sort((a, b) => a - b);
+  }, [matchSourceCondition, trMatches]);
+
   const filteredMatches = useMemo(() => {
     return trMatches.filter(({ office, hubOffice, matchTier, sourceTr, targetTr }) => {
       if (matchTierFilter !== 'all' && matchTier !== matchTierFilter) return false;
@@ -726,7 +766,7 @@ export default function App() {
       if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return false;
       if (matchRating !== 'all') {
         const r = Number(matchRating);
-        if (sourceTr.ratedKva !== r && targetTr.ratedKva !== r) return false;
+        if (sourceTr.ratedKva !== r) return false;
       }
       if (matchSearchQuery.trim()) {
         const q = matchSearchQuery.toLowerCase().trim();
@@ -919,6 +959,14 @@ export default function App() {
     let colFeederIndex = headerCols.findIndex((c, idx) => idx !== COL_D_INDEX && idx !== COL_E_INDEX && /feeder|ฟีดเดอร์|วงจร/i.test(c));
     if (colFeederIndex === -1) colFeederIndex = headerCols.length > 2 && colKvaIndex !== 2 ? 2 : -1;
 
+    // Phase currents: Column F (index 5) = Ia, Column G (index 6) = Ib, Column H (index 7) = Ic
+    const foundIaIdx = headerCols.findIndex(c => /^ia$/i.test(c.trim()));
+    const colIaIndex = foundIaIdx !== -1 ? foundIaIdx : (headerCols.length > 5 ? 5 : -1);
+    const foundIbIdx = headerCols.findIndex(c => /^ib$/i.test(c.trim()));
+    const colIbIndex = foundIbIdx !== -1 ? foundIbIdx : (headerCols.length > 6 ? 6 : -1);
+    const foundIcIdx = headerCols.findIndex(c => /^ic$/i.test(c.trim()));
+    const colIcIndex = foundIcIdx !== -1 ? foundIcIdx : (headerCols.length > 7 ? 7 : -1);
+
     let colY2Index = headerCols.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
     if (colY2Index === -1) colY2Index = 6;
 
@@ -1042,6 +1090,10 @@ export default function App() {
         cleanHub13 = getHub13ForOffice(cleanOffice);
       }
 
+      const iaVal = colIaIndex !== -1 && colIaIndex < cols.length ? parsePhaseCurrent(cols[colIaIndex]) : null;
+      const ibVal = colIbIndex !== -1 && colIbIndex < cols.length ? parsePhaseCurrent(cols[colIbIndex]) : null;
+      const icVal = colIcIndex !== -1 && colIcIndex < cols.length ? parsePhaseCurrent(cols[colIcIndex]) : null;
+
       parsedTransformers.push({
         id: `row_${i}_${Date.now()}`,
         trCode, // PEA หม้อแปลง จากคอลัมน์ A (ข้อมูลตั้งต้น)
@@ -1052,6 +1104,9 @@ export default function App() {
         year1LoadPct: y2Ago, // ข้อมูล 2 ปีก่อน (วิเคราะห์ย้อนหลัง 2 ปี)
         year2LoadPct: y1Ago, // ข้อมูล 1 ปีก่อน (วิเคราะห์ย้อนหลัง 1 ปี)
         year3LoadPct: yCurrent, // ข้อมูลปีปัจจุบัน (ข้อมูลตั้งต้น)
+        ia: iaVal,
+        ib: ibVal,
+        ic: icVal,
         location: locationVal, // สถานที่ติดตั้ง (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ B)
         latitude: !isNaN(lat!) ? lat : undefined,
         longitude: !isNaN(lng!) ? lng : undefined,
@@ -1394,7 +1449,7 @@ export default function App() {
           <nav className="flex space-x-1 sm:space-x-8 overflow-x-auto py-3">
             {[
               { id: 'dashboard', label: 'แดชบอร์ดภาพรวม', icon: BarChart3, count: null },
-              { id: 'target', label: 'หม้อแปลงเข้าเกณฑ์ปรับลด', icon: AlertTriangle, count: stats.totalEligible, badgeColor: 'bg-rose-100 text-rose-700' },
+              { id: 'target', label: 'หม้อแปลงเข้าเกณฑ์ลดขนาด', icon: AlertTriangle, count: stats.totalEligible, badgeColor: 'bg-rose-100 text-rose-700' },
               { id: 'map', label: 'แผนที่หม้อแปลง', icon: Layers, count: null },
               { id: 'trmatching', label: 'TR Matching', icon: Shuffle, count: trMatches.length, badgeColor: 'bg-indigo-100 text-indigo-700' },
               { id: 'database', label: 'รายการหม้อแปลงทั้งหมด', icon: Layers, count: stats.total },
@@ -1743,7 +1798,16 @@ export default function App() {
                           <td className="py-2.5 px-2 text-center font-mono text-xs text-slate-500">
                             {(targetPage - 1) * TARGET_ITEMS_PER_PAGE + idx + 1}
                           </td>
-                          <td className="py-2.5 px-2 font-bold text-slate-900 font-mono whitespace-nowrap">{tr.trCode}</td>
+                          <td className="py-2.5 px-2 font-bold text-slate-900 font-mono whitespace-nowrap">
+                            <button
+                              onClick={() => handleShowTransformerOnMap(tr)}
+                              className="inline-flex items-center gap-1.5 text-slate-900 hover:text-emerald-700 hover:underline cursor-pointer group"
+                              title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
+                            >
+                              <span>{tr.trCode}</span>
+                              <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 transition-colors" />
+                            </button>
+                          </td>
                           <td className="py-2.5 px-2 text-slate-800 font-medium whitespace-nowrap">{tr.feaOffice}</td>
                           <td className="py-2.5 px-2 text-slate-700 text-xs">{tr.location || '-'}</td>
                           <td className="py-2.5 px-2 text-center font-bold text-indigo-600 font-mono">{tr.ratedKva}</td>
@@ -2036,6 +2100,7 @@ export default function App() {
                           setMapOffice(office);
                           setMapRating('all');
                           setMapSearchQuery('');
+                          setFocusedMapTrId(null);
 
                           const officeEligible = stats.eligibleList.filter(({ tr }) => tr.feaOffice === office && (tr as any).latitude && (tr as any).longitude);
                           if (officeEligible.length > 0) {
@@ -2179,7 +2244,7 @@ export default function App() {
                   {matchSourceCondition === 'rightsizing'
                     ? 'นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) '
                     : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน '}
-                  ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% โดย
+                  ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% (ตั้งแต่ขนาด 50 kVA 3 เฟส ขึ้นไป ที่มีค่ากระแสเฟส Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
                   <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
                   <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
                   <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
@@ -2205,7 +2270,11 @@ export default function App() {
                     <button
                       onClick={() => {
                         setMatchSourceCondition('rightsizing');
-                        if (!['all', '50', '100', '160', '250'].includes(matchRating)) {
+                        if (
+                          matchRating !== 'all' &&
+                          !['100', '160', '250'].includes(matchRating) &&
+                          !rightsizingMatches.some(m => String(m.sourceTr.ratedKva) === matchRating)
+                        ) {
                           setMatchRating('all');
                         }
                       }}
@@ -2299,7 +2368,7 @@ export default function App() {
                     }}
                     className="w-full h-9 px-3 text-xs border border-indigo-200 rounded-lg bg-indigo-50/40 text-indigo-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
-                    <option value="all">ทุก กฟฟ.13 จุดรวมงาน ({hubOffices13.length} จุดรวมงาน)</option>
+                    <option value="all">ทุก กฟฟ.13 จุดรวมงาน</option>
                     {hubOffices13.map(hub => (
                       <option key={hub} value={hub}>{hub}</option>
                     ))}
@@ -2334,17 +2403,11 @@ export default function App() {
                     className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="all">ทุกพิกัด kVA</option>
-                    <option value="50">พิกัด 50 kVA</option>
-                    <option value="100">พิกัด 100 kVA</option>
-                    <option value="160">พิกัด 160 kVA</option>
-                    <option value="250">พิกัด 250 kVA</option>
-                    {matchSourceCondition === 'currentUnder30' && (
-                      <>
-                        <option value="315">พิกัด 315 kVA</option>
-                        <option value="400">พิกัด 400 kVA</option>
-                        <option value="500">พิกัด 500 kVA</option>
-                      </>
-                    )}
+                    {matchSourceRatingOptions.map(kva => (
+                      <option key={kva} value={String(kva)}>
+                        พิกัด {kva} kVA
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -2433,22 +2496,7 @@ export default function App() {
                           </td>
                           <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
                             <button
-                              onClick={() => {
-                                setMapOffice(sourceTr.feaOffice);
-                                setMapRating('all');
-                                setMapSearchQuery(sourceTr.trCode);
-
-                                const lat = (sourceTr as any).latitude;
-                                const lng = (sourceTr as any).longitude;
-                                if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-                                  setMapCenter({ lat: Number(lat), lng: Number(lng) });
-                                  setMapZoom(16);
-                                } else {
-                                  setMapCenter({ lat: 6.845, lng: 101.233 });
-                                  setMapZoom(12);
-                                }
-                                setActiveTab('map');
-                              }}
+                              onClick={() => handleShowTransformerOnMap(sourceTr)}
                               className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
                               title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
                             >
@@ -2468,22 +2516,7 @@ export default function App() {
                           </td>
                           <td className="py-3 px-3 font-mono font-bold text-rose-700 text-xs whitespace-nowrap bg-rose-50/30">
                             <button
-                              onClick={() => {
-                                setMapOffice(targetTr.feaOffice);
-                                setMapRating('all');
-                                setMapSearchQuery(targetTr.trCode);
-
-                                const lat = (targetTr as any).latitude;
-                                const lng = (targetTr as any).longitude;
-                                if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-                                  setMapCenter({ lat: Number(lat), lng: Number(lng) });
-                                  setMapZoom(16);
-                                } else {
-                                  setMapCenter({ lat: 6.845, lng: 101.233 });
-                                  setMapZoom(12);
-                                }
-                                setActiveTab('map');
-                              }}
+                              onClick={() => handleShowTransformerOnMap(targetTr)}
                               className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-900 hover:underline cursor-pointer group"
                               title="กดเพื่อดูตำแหน่งพิกัดหม้อแปลงปลายทางบนแผนที่"
                             >
@@ -2567,14 +2600,20 @@ export default function App() {
                     type="text"
                     placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., สถานที่..."
                     value={mapSearchQuery}
-                    onChange={(e) => setMapSearchQuery(e.target.value)}
+                    onChange={(e) => {
+                      setFocusedMapTrId(null);
+                      setMapSearchQuery(e.target.value);
+                    }}
                     className="w-full pl-9 pr-4 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500"
                   />
                 </div>
 
                 <select
                   value={mapOffice}
-                  onChange={(e) => setMapOffice(e.target.value)}
+                  onChange={(e) => {
+                    setFocusedMapTrId(null);
+                    setMapOffice(e.target.value);
+                  }}
                   className="py-1.5 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
                 >
                   <option value="all">ทุก กฟฟ. (34 กฟฟ.)</option>
@@ -2585,7 +2624,10 @@ export default function App() {
 
                 <select
                   value={mapRating}
-                  onChange={(e) => setMapRating(e.target.value)}
+                  onChange={(e) => {
+                    setFocusedMapTrId(null);
+                    setMapRating(e.target.value);
+                  }}
                   className="py-1.5 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
                 >
                   <option value="all">ทุกพิกัด kVA</option>
@@ -2598,6 +2640,7 @@ export default function App() {
                 {(mapSearchQuery || mapOffice !== 'all' || mapRating !== 'all') && (
                   <button
                     onClick={() => {
+                      setFocusedMapTrId(null);
                       setMapSearchQuery('');
                       setMapOffice('all');
                       setMapRating('all');
@@ -2686,6 +2729,7 @@ export default function App() {
                   mapOffice={mapOffice}
                   mapRating={mapRating}
                   mapSearchQuery={mapSearchQuery}
+                  focusedMapTrId={focusedMapTrId}
                   onSelectTransformer={setSelectedTransformer}
                 />
               </div>
@@ -2880,6 +2924,14 @@ export default function App() {
                               </div>
                             )}
                           </div>
+                          {pairedTr.ia != null && pairedTr.ib != null && pairedTr.ic != null && (
+                            <div className="col-span-2">
+                              <span className="text-[11px] text-slate-500 block">ค่ากระแสเฟสหม้อแปลงคู่ (3 เฟส)</span>
+                              <span className="font-mono text-slate-800 font-semibold">
+                                Ia: {format2Decimals(pairedTr.ia)} A · Ib: {format2Decimals(pairedTr.ib)} A · Ic: {format2Decimals(pairedTr.ic)} A
+                              </span>
+                            </div>
+                          )}
                           <div className="col-span-2">
                             <span className="text-[11px] text-slate-500 block">สถานที่ติดตั้งหม้อแปลงที่จับคู่ด้วย</span>
                             <span className="text-slate-700">{pairedTr.location || '-'}</span>

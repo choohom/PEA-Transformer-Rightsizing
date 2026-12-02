@@ -8,11 +8,32 @@ export interface TransformerRecord {
   year1LoadPct: number; // โหลด 2 ปีก่อน (%) จากชีท "ข้อมูล 2 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 2 ปี)
   year2LoadPct: number; // โหลด 1 ปีก่อน (%) จากชีท "ข้อมูล 1 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 1 ปี)
   year3LoadPct: number; // โหลดปีปัจจุบัน (%) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ E (ข้อมูลตั้งต้น)
+  ia?: number | null; // กระแสเฟส A (A) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ F
+  ib?: number | null; // กระแสเฟส B (A) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ G
+  ic?: number | null; // กระแสเฟส C (A) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ H
   location: string; // สถานที่ติดตั้ง (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ B)
   latitude?: number; // จากชีท คอลัมน์ AH
   longitude?: number; // จากชีท คอลัมน์ AI
   installationDate: string;
   status: 'Normal' | 'Target Rightsizing' | 'Action Planned' | 'Completed';
+}
+
+export function parsePhaseCurrent(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!str || str === '-' || str === '--') return null;
+  const cleaned = str.replace(/[^0-9.-]/g, '');
+  if (!cleaned || cleaned === '-') return null;
+  const num = Number(cleaned);
+  return !isNaN(num) && num > 0 ? Number(num.toFixed(2)) : null;
+}
+
+export function hasAllThreePhaseCurrents(tr: TransformerRecord): boolean {
+  return (
+    tr.ia !== undefined && tr.ia !== null && !isNaN(tr.ia) && tr.ia > 0 &&
+    tr.ib !== undefined && tr.ib !== null && !isNaN(tr.ib) && tr.ib > 0 &&
+    tr.ic !== undefined && tr.ic !== null && !isNaN(tr.ic) && tr.ic > 0
+  );
 }
 
 export const PEA_OFFICES = [
@@ -144,6 +165,9 @@ export function generateInitialTransformers(): TransformerRecord[] {
     year1LoadPct: 16.5, // โหลด 2 ปีก่อน (%)
     year2LoadPct: 18.2, // โหลด 1 ปีก่อน (%)
     year3LoadPct: 15.08, // โหลดปีปัจจุบัน (%)
+    ia: 21.8,
+    ib: 20.5,
+    ic: 22.9,
     location: 'จุดติดตั้ง ถ.เพชรเกษม หน้า สนง. กฟจ.สงขลา',
     installationDate: '2020-03-15',
     status: 'Target Rightsizing'
@@ -198,6 +222,14 @@ export function generateInitialTransformers(): TransformerRecord[] {
       const baseLat = 6.5 + (officeIdx % 6) * 0.3 + (i * 0.02) % 0.4;
       const baseLng = 100.5 + (officeIdx % 6) * 0.35 + (i * 0.025) % 0.5;
       
+      // Estimate realistic 3-phase currents (A) based on kVA and load %
+      // Rated 3-phase LV current ~ 1.44 * kVA (at 400V)
+      const approxPerPhaseA = ((y3 / 100) * ratedKva * 1.44);
+      const isNon3Phase50 = ratedKva === 50 && (i === 9 || i === 15);
+      const iaVal = Number((approxPerPhaseA * (0.95 + (i % 3) * 0.05)).toFixed(2));
+      const ibVal = isNon3Phase50 && i === 15 ? null : Number((approxPerPhaseA * (0.92 + ((i + 1) % 3) * 0.06)).toFixed(2));
+      const icVal = isNon3Phase50 ? null : Number((approxPerPhaseA * (0.94 + ((i + 2) % 3) * 0.05)).toFixed(2));
+
       list.push({
         id: `tr_${idCounter}`,
         trCode,
@@ -208,6 +240,9 @@ export function generateInitialTransformers(): TransformerRecord[] {
         year1LoadPct: y1,
         year2LoadPct: y2,
         year3LoadPct: y3,
+        ia: iaVal,
+        ib: ibVal,
+        ic: icVal,
         location: (i === 6)
           ? `โครงการเคหะชุมชน ซอย ${(officeIdx % 5) + 1}`
           : (i === 7)

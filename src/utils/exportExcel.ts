@@ -62,6 +62,7 @@ export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_
     'PEA หม้อแปลง ปลายทาง (โหลดเกิน)',
     'พิกัดเดิมปลายทาง (kVA)',
     'โหลดปัจจุบันปลายทาง (%)',
+    'กระแสปลายทาง Ia / Ib / Ic (A)',
     '% โหลดใหม่หลังจับคู่',
     'ระยะห่าง (km)'
   ];
@@ -71,6 +72,10 @@ export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_
     const tierLabel = m.matchTier === 'hub13'
       ? 'อันดับรอง: ภายใน กฟฟ.13 จุดรวมงาน'
       : 'อันดับแรก: ภายใน กฟฟ. เดียวกัน';
+    const targetPhaseCurrents =
+      m.targetTr.ia != null && m.targetTr.ib != null && m.targetTr.ic != null
+        ? `${Number(m.targetTr.ia).toFixed(2)} / ${Number(m.targetTr.ib).toFixed(2)} / ${Number(m.targetTr.ic).toFixed(2)}`
+        : '-';
     return [
       idx + 1,
       `"${tierLabel}"`,
@@ -83,6 +88,7 @@ export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_
       `"${m.targetTr.trCode}"`,
       m.targetTr.ratedKva,
       m.targetTr.year3LoadPct.toFixed(2),
+      `"${targetPhaseCurrents}"`,
       m.targetNewLoadPct.toFixed(2),
       m.distanceKm !== null ? m.distanceKm : '-'
     ];

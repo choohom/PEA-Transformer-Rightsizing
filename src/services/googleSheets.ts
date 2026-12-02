@@ -1,4 +1,4 @@
-import { TransformerRecord, formatPeaTransformerCode, PEA_OFFICES, getHub13ForOffice, isExcludedLocation as checkExcludedLocation } from '../data/mockTransformers';
+import { TransformerRecord, formatPeaTransformerCode, PEA_OFFICES, getHub13ForOffice, isExcludedLocation as checkExcludedLocation, parsePhaseCurrent } from '../data/mockTransformers';
 
 export const TARGET_SPREADSHEET_ID = '1dKqK6soiSHHnaqemJbr8GCHCv7or4Ro8Htess1g-ovw';
 
@@ -181,6 +181,14 @@ export function parseSheetDataToTransformers(
   // Feeder column (avoid Column D: พิกัดเดิม and Column E: โหลดปีปัจจุบัน)
   let colFeederIndex = header.findIndex((c, idx) => idx !== COL_D_INDEX && idx !== COL_E_INDEX && /feeder|ฟีดเดอร์|วงจร/i.test(c));
   if (colFeederIndex === -1) colFeederIndex = header.length > 2 && colKvaIndex !== 2 ? 2 : -1;
+
+  // Phase currents: Column F (index 5) = Ia, Column G (index 6) = Ib, Column H (index 7) = Ic
+  const foundIa = header.findIndex(c => /^ia$/i.test(c.trim()));
+  const colIaIndex = foundIa !== -1 ? foundIa : (header.length > 5 ? 5 : -1);
+  const foundIb = header.findIndex(c => /^ib$/i.test(c.trim()));
+  const colIbIndex = foundIb !== -1 ? foundIb : (header.length > 6 ? 6 : -1);
+  const foundIc = header.findIndex(c => /^ic$/i.test(c.trim()));
+  const colIcIndex = foundIc !== -1 ? foundIc : (header.length > 7 ? 7 : -1);
 
   let colY1Ago = header.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
   if (colY1Ago === -1) colY1Ago = 6;
@@ -388,6 +396,10 @@ export function parseSheetDataToTransformers(
       hubOffice = getHub13ForOffice(office);
     }
 
+    const ia = colIaIndex !== -1 && colIaIndex < row.length ? parsePhaseCurrent(row[colIaIndex]) : null;
+    const ib = colIbIndex !== -1 && colIbIndex < row.length ? parsePhaseCurrent(row[colIbIndex]) : null;
+    const ic = colIcIndex !== -1 && colIcIndex < row.length ? parsePhaseCurrent(row[colIcIndex]) : null;
+
     parsedTransformers.push({
       id: `tr_${i}_${Date.now()}`,
       trCode,
@@ -398,6 +410,9 @@ export function parseSheetDataToTransformers(
       year1LoadPct: y2, // ข้อมูล 2 ปีก่อน
       year2LoadPct: y1, // ข้อมูล 1 ปีก่อน
       year3LoadPct: yCurrent, // ข้อมูลปีปัจจุบัน
+      ia,
+      ib,
+      ic,
       location: location, // สถานที่ติดตั้ง (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ B)
       latitude: !isNaN(lat!) ? lat : undefined,
       longitude: !isNaN(lng!) ? lng : undefined,
