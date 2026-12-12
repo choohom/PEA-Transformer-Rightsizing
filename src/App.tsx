@@ -677,9 +677,9 @@ export default function App() {
   const [matchSourceCondition, setMatchSourceCondition] = useState<'rightsizing' | 'currentUnder30'>('rightsizing');
   const [matchTierFilter, setMatchTierFilter] = useState<'all' | 'office34' | 'hub13'>('all');
 
-  // Helper function to verify if new load percentage is strictly below 50% (< 50%)
+  // Helper function to verify if new load percentage falls within 30% - 50% (inclusive)
   const isInMatchLoadRange = (loadPct: number): boolean => {
-    return loadPct < 50;
+    return loadPct >= 30 && loadPct <= 50;
   };
 
   // Compute TR Matching pairs (Two-Tier, No Duplicates):
@@ -2590,8 +2590,8 @@ export default function App() {
                     : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน (พิจารณาเฉพาะข้อมูลโหลดในปีปัจจุบันเท่านั้น) '}
                   ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% (ตั้งแต่ขนาด 50 kVA 3 เฟส ขึ้นไป ที่มีค่ากระแสเฟส Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
                   <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
-                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้อง{' '}
-                  <span className="font-bold text-indigo-700 font-mono">&lt; 50%</span>
+                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
+                  <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
                 </p>
               </div>
               <button
@@ -2764,7 +2764,7 @@ export default function App() {
                   </span>
                   <span className="text-slate-300">|</span>
                   <span>
-                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">&lt; 50%</strong>
+                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong>
                   </span>
                 </div>
                 <button
