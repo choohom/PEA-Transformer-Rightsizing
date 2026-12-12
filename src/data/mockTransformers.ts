@@ -5,8 +5,8 @@ export interface TransformerRecord {
   hubOffice?: string; // กฟฟ.13 จุดรวมงาน (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ AJ)
   feeder: string;
   ratedKva: number; // พิกัดเดิม (kVA) (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ D)
-  year1LoadPct: number; // โหลด 2 ปีก่อน (%) จากชีท "ข้อมูล 2 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 2 ปี)
-  year2LoadPct: number; // โหลด 1 ปีก่อน (%) จากชีท "ข้อมูล 1 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 1 ปี)
+  year1LoadPct: number | null; // โหลด 2 ปีก่อน (%) จากชีท "ข้อมูล 2 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 2 ปี)
+  year2LoadPct: number | null; // โหลด 1 ปีก่อน (%) จากชีท "ข้อมูล 1 ปีก่อน" คอลัมน์ E (วิเคราะห์ย้อนหลัง 1 ปี)
   year3LoadPct: number; // โหลดปีปัจจุบัน (%) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ E (ข้อมูลตั้งต้น)
   ia?: number | null; // กระแสเฟส A (A) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ F
   ib?: number | null; // กระแสเฟส B (A) จากชีท "ข้อมูลปีปัจจุบัน" คอลัมน์ G
@@ -321,7 +321,26 @@ export function evaluateTransformerRightsizing(tr: TransformerRecord, maxNewLoad
     };
   }
 
-  // Condition: % load < 30% for 3 consecutive years
+  // Condition: must have complete 3-year load data and % load < 30% for 3 consecutive years
+  if (
+    tr.year1LoadPct === undefined ||
+    tr.year1LoadPct === null ||
+    isNaN(tr.year1LoadPct) ||
+    tr.year2LoadPct === undefined ||
+    tr.year2LoadPct === null ||
+    isNaN(tr.year2LoadPct) ||
+    isNaN(tr.year3LoadPct)
+  ) {
+    return {
+      isEligible: false,
+      currentKva: tr.ratedKva,
+      recommendedKva: null,
+      newLoadPct: null,
+      currentLoadKva: null,
+      reason: `ไม่เข้าเกณฑ์: ไม่มีข้อมูลโหลดย้อนหลังครบ 3 ปี (2 ปีก่อน: ${tr.year1LoadPct != null ? `${tr.year1LoadPct.toFixed(2)}%` : '-'}, 1 ปีก่อน: ${tr.year2LoadPct != null ? `${tr.year2LoadPct.toFixed(2)}%` : '-'}, ปีปัจจุบัน: ${tr.year3LoadPct.toFixed(2)}%)`
+    };
+  }
+
   if (tr.year1LoadPct >= 30 || tr.year2LoadPct >= 30 || tr.year3LoadPct >= 30) {
     return {
       isEligible: false,

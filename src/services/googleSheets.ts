@@ -190,11 +190,8 @@ export function parseSheetDataToTransformers(
   const foundIc = header.findIndex(c => /^ic$/i.test(c.trim()));
   const colIcIndex = foundIc !== -1 ? foundIc : (header.length > 7 ? 7 : -1);
 
-  let colY1Ago = header.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
-  if (colY1Ago === -1) colY1Ago = 6;
-
-  let colY2Ago = header.findIndex(c => /2.*ปี|y1|load.*1|โหลด.*1|ปี.*1/i.test(c));
-  if (colY2Ago === -1) colY2Ago = 5;
+  const colY1Ago = header.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
+  const colY2Ago = header.findIndex(c => /2.*ปี|y1|load.*1|โหลด.*1|ปี.*1/i.test(c));
 
   // Build maps from historical sheets: PEA หม้อแปลง => % load
   const extractMap = (rows?: string[][]) => {
@@ -356,22 +353,24 @@ export function parseSheetDataToTransformers(
         yCurrent = parsed;
       }
     }
-    if (isNaN(yCurrent) || !yCurrent) {
-      yCurrent = Number((16 + ((i + 3) % 12)).toFixed(2));
+    if (isNaN(yCurrent)) {
+      yCurrent = 0;
     }
 
     // % Load: 1 ปีก่อน (วิเคราะห์ย้อนหลัง 1 ปี จากชีท ข้อมูล 1 ปีก่อน)
-    let y1 = getHistoricalVal(prior1Map, trCode, rawCode);
-    if (y1 === undefined) {
-      const fromBase = colY1Ago < row.length ? Number(String(row[colY1Ago]).replace(/[^0-9.]/g, '')) : NaN;
-      y1 = !isNaN(fromBase) && fromBase > 0 ? fromBase : Number((14 + ((i + 2) % 15)).toFixed(2));
+    let y1: number | null = getHistoricalVal(prior1Map, trCode, rawCode) ?? null;
+    if (y1 === null && colY1Ago !== -1 && colY1Ago < row.length && row[colY1Ago] !== undefined && String(row[colY1Ago]).trim() !== '') {
+      const fromBaseStr = String(row[colY1Ago]).replace(/[^0-9.]/g, '');
+      const fromBase = Number(fromBaseStr);
+      if (!isNaN(fromBase) && fromBaseStr.length > 0) y1 = fromBase;
     }
 
     // % Load: 2 ปีก่อน (วิเคราะห์ย้อนหลัง 2 ปี จากชีท ข้อมูล 2 ปีก่อน)
-    let y2 = getHistoricalVal(prior2Map, trCode, rawCode);
-    if (y2 === undefined) {
-      const fromBase = colY2Ago < row.length ? Number(String(row[colY2Ago]).replace(/[^0-9.]/g, '')) : NaN;
-      y2 = !isNaN(fromBase) && fromBase > 0 ? fromBase : Number((15 + (i % 14)).toFixed(2));
+    let y2: number | null = getHistoricalVal(prior2Map, trCode, rawCode) ?? null;
+    if (y2 === null && colY2Ago !== -1 && colY2Ago < row.length && row[colY2Ago] !== undefined && String(row[colY2Ago]).trim() !== '') {
+      const fromBaseStr = String(row[colY2Ago]).replace(/[^0-9.]/g, '');
+      const fromBase = Number(fromBaseStr);
+      if (!isNaN(fromBase) && fromBaseStr.length > 0) y2 = fromBase;
     }
 
     // Feeder
@@ -379,7 +378,7 @@ export function parseSheetDataToTransformers(
 
     // ไม่เอาหม้อแปลงที่สถานที่ติดตั้ง มีคำว่า จัดสรร, หมู่บ้าน, โครงการ, สถานีอัดประจุ, เช่า, ค่าย หรือ EV เข้ามาคำนวณในระบบนี้
     const isExcludedLocation = checkExcludedLocation(location);
-    const isEligible = !isExcludedLocation && (y2 < 30 && y1 < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal));
+    const isEligible = !isExcludedLocation && (y2 !== null && y1 !== null && y2 < 30 && y1 < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal));
 
     // AH is index 33, AI is index 34
     const lat = row.length > 33 ? Number(row[33]) : undefined;

@@ -22,7 +22,6 @@ import {
   X,
   FileUp,
   ClipboardPaste,
-  LogIn,
   LogOut,
   Database,
   CheckCircle,
@@ -38,11 +37,14 @@ import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTr
 import { exportTransformersToExcel, exportTRMatchingToExcel } from './utils/exportExcel';
 import { parseCsvRows } from './utils/csvParser';
 import { 
-  initAuth, 
+  subscribeAuthState,
+  fetchUserProfile,
+  EmployeeProfile,
   googleSignIn, 
   logout, 
   getAccessToken 
 } from './services/firebaseAuth';
+import { AuthGateScreen } from './components/AuthGateScreen';
 import { 
   TARGET_SPREADSHEET_ID, 
   fetchSpreadsheetInfo, 
@@ -60,6 +62,17 @@ export const format2Decimals = (val: number | string | null | undefined): string
   return num.toFixed(2);
 };
 
+interface MatchedMapPair {
+  sourceTr: TransformerRecord;
+  targetTr: TransformerRecord;
+  clickedRole: 'source' | 'target';
+  recommendedKva: number | null;
+  sourceNewLoadPct: number | null;
+  targetNewLoadPct: number;
+  distanceKm: number | null;
+  matchTier: 'office34' | 'hub13';
+}
+
 interface MapLibreContainerProps {
   center: { lat: number; lng: number };
   zoom: number;
@@ -68,6 +81,7 @@ interface MapLibreContainerProps {
   mapRating: string;
   mapSearchQuery: string;
   focusedMapTrId?: string | null;
+  matchedMapPair?: MatchedMapPair | null;
   onSelectTransformer: (tr: TransformerRecord) => void;
 }
 
@@ -79,11 +93,13 @@ function MapLibreContainer({
   mapRating,
   mapSearchQuery,
   focusedMapTrId,
+  matchedMapPair,
   onSelectTransformer
 }: MapLibreContainerProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<maplibregl.Marker[]>([]);
+  const lastFittedPairKeyRef = useRef<string | null>(null);
 
   // Initialize Map
   useEffect(() => {
@@ -102,18 +118,71 @@ function MapLibreContainer({
     return () => {
       map.remove();
       mapRef.current = null;
+      lastFittedPairKeyRef.current = null;
     };
   }, []);
 
-  // Update Center & Zoom when search or office selection changes
+  // Fit bounds when a matched pair is selected
   useEffect(() => {
-    if (mapRef.current) {
-      mapRef.current.flyTo({
-        center: [center.lng, center.lat],
-        zoom: zoom,
-        essential: true,
-      });
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (!matchedMapPair) {
+      lastFittedPairKeyRef.current = null;
+      return;
     }
+
+    const pairKey = `${matchedMapPair.sourceTr.id}_${matchedMapPair.targetTr.id}`;
+    if (lastFittedPairKeyRef.current === pairKey) return;
+
+    const lat1 = Number((matchedMapPair.sourceTr as any).latitude);
+    const lng1 = Number((matchedMapPair.sourceTr as any).longitude);
+    const lat2 = Number((matchedMapPair.targetTr as any).latitude);
+    const lng2 = Number((matchedMapPair.targetTr as any).longitude);
+    const has1 = Boolean((matchedMapPair.sourceTr as any).latitude && (matchedMapPair.sourceTr as any).longitude && !isNaN(lat1) && !isNaN(lng1));
+    const has2 = Boolean((matchedMapPair.targetTr as any).latitude && (matchedMapPair.targetTr as any).longitude && !isNaN(lat2) && !isNaN(lng2));
+
+    if (has1 && has2) {
+      lastFittedPairKeyRef.current = pairKey;
+      if (Math.abs(lat1 - lat2) < 0.0001 && Math.abs(lng1 - lng2) < 0.0001) {
+        map.flyTo({ center: [lng1, lat1], zoom: 16, essential: true });
+      } else {
+        const bounds = new maplibregl.LngLatBounds(
+          [Math.min(lng1, lng2), Math.min(lat1, lat2)],
+          [Math.max(lng1, lng2), Math.max(lat1, lat2)]
+        );
+        map.fitBounds(bounds, { padding: { top: 160, bottom: 80, left: 100, right: 100 }, maxZoom: 15, duration: 700 });
+      }
+    }
+  }, [matchedMapPair]);
+
+  // Update Center & Zoom when search, office selection, or banner pin focus changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (matchedMapPair) {
+      const pairKey = `${matchedMapPair.sourceTr.id}_${matchedMapPair.targetTr.id}`;
+      const lat1 = Number((matchedMapPair.sourceTr as any).latitude);
+      const lng1 = Number((matchedMapPair.sourceTr as any).longitude);
+      const lat2 = Number((matchedMapPair.targetTr as any).latitude);
+      const lng2 = Number((matchedMapPair.targetTr as any).longitude);
+      const hasBoth = Boolean(
+        (matchedMapPair.sourceTr as any).latitude &&
+        (matchedMapPair.sourceTr as any).longitude &&
+        (matchedMapPair.targetTr as any).latitude &&
+        (matchedMapPair.targetTr as any).longitude &&
+        !isNaN(lat1) && !isNaN(lng1) && !isNaN(lat2) && !isNaN(lng2)
+      );
+      if (hasBoth && lastFittedPairKeyRef.current === pairKey && zoom === 13) {
+        return;
+      }
+    }
+
+    map.flyTo({
+      center: [center.lng, center.lat],
+      zoom: zoom,
+      essential: true,
+    });
   }, [center.lat, center.lng, zoom]);
 
   // Update Markers
@@ -125,17 +194,25 @@ function MapLibreContainer({
     markersRef.current.forEach(m => m.remove());
     markersRef.current = [];
 
-    // Add markers for eligible transformers
-    transformers.forEach(tr => {
-      if (mapOffice !== 'all' && tr.feaOffice !== mapOffice) return;
-      if (mapRating !== 'all' && tr.ratedKva !== Number(mapRating)) return;
-      if (mapSearchQuery.trim()) {
-        const q = mapSearchQuery.toLowerCase().trim();
-        const matchCode = tr.trCode.toLowerCase().includes(q);
-        const matchOffice = tr.feaOffice.toLowerCase().includes(q);
-        const matchLoc = (tr.location || '').toLowerCase().includes(q);
-        const matchRaw = tr.trCode.replace(/-/g, '').includes(q.replace(/-/g, ''));
-        if (!matchCode && !matchOffice && !matchLoc && !matchRaw) return;
+    const pairItems: { tr: TransformerRecord; pairRole: 'source' | 'target' }[] = matchedMapPair
+      ? [
+          { tr: matchedMapPair.sourceTr, pairRole: 'source' },
+          { tr: matchedMapPair.targetTr, pairRole: 'target' }
+        ]
+      : transformers.map(tr => ({ tr, pairRole: 'source' as const }));
+
+    pairItems.forEach(({ tr, pairRole }) => {
+      if (!matchedMapPair) {
+        if (mapOffice !== 'all' && tr.feaOffice !== mapOffice) return;
+        if (mapRating !== 'all' && tr.ratedKva !== Number(mapRating)) return;
+        if (mapSearchQuery.trim()) {
+          const q = mapSearchQuery.toLowerCase().trim();
+          const matchCode = tr.trCode.toLowerCase().includes(q);
+          const matchOffice = tr.feaOffice.toLowerCase().includes(q);
+          const matchLoc = (tr.location || '').toLowerCase().includes(q);
+          const matchRaw = tr.trCode.replace(/-/g, '').includes(q.replace(/-/g, ''));
+          if (!matchCode && !matchOffice && !matchLoc && !matchRaw) return;
+        }
       }
 
       const lat = (tr as any).latitude;
@@ -143,28 +220,59 @@ function MapLibreContainer({
       if (!lat || !lng) return;
 
       const evalRes = evaluateTransformerRightsizing(tr);
-      const isSearched = Boolean(mapSearchQuery.trim() && (
-        tr.trCode.toLowerCase().includes(mapSearchQuery.toLowerCase().trim()) ||
-        tr.trCode.replace(/-/g, '').includes(mapSearchQuery.replace(/-/g, '').toLowerCase().trim())
-      ));
-
-      if (!evalRes.isEligible && !isSearched) return;
+      if (!matchedMapPair) {
+        const isSearched = Boolean(mapSearchQuery.trim() && (
+          tr.trCode.toLowerCase().includes(mapSearchQuery.toLowerCase().trim()) ||
+          tr.trCode.replace(/-/g, '').includes(mapSearchQuery.replace(/-/g, '').toLowerCase().trim())
+        ));
+        if (!evalRes.isEligible && !isSearched) return;
+      }
 
       // Custom Pin Marker Element (separated container from visual pin to prevent transform overrides)
       const el = document.createElement('div');
       el.className = 'custom-map-marker-container';
+      el.style.display = 'flex';
+      el.style.flexDirection = 'column';
+      el.style.alignItems = 'center';
 
       const isOverloaded = tr.year3LoadPct > 80;
-      const bgColor = evalRes.isEligible ? '#059669' : (isOverloaded ? '#e11d48' : '#2563eb');
-      const borderColor = evalRes.isEligible ? '#047857' : (isOverloaded ? '#be123c' : '#1d4ed8');
+      const isPairSource = Boolean(matchedMapPair && pairRole === 'source');
+      const isPairTarget = Boolean(matchedMapPair && pairRole === 'target');
+
+      const bgColor = isPairSource
+        ? '#059669'
+        : isPairTarget
+          ? '#e11d48'
+          : (evalRes.isEligible ? '#059669' : (isOverloaded ? '#e11d48' : '#2563eb'));
+      const borderColor = isPairSource
+        ? '#047857'
+        : isPairTarget
+          ? '#be123c'
+          : (evalRes.isEligible ? '#047857' : (isOverloaded ? '#be123c' : '#1d4ed8'));
+
+      if (matchedMapPair) {
+        const roleLabel = document.createElement('div');
+        roleLabel.style.backgroundColor = isPairSource ? '#065f46' : '#9f1239';
+        roleLabel.style.color = '#ffffff';
+        roleLabel.style.fontSize = '10px';
+        roleLabel.style.fontWeight = '700';
+        roleLabel.style.padding = '2px 6px';
+        roleLabel.style.borderRadius = '6px';
+        roleLabel.style.marginBottom = '3px';
+        roleLabel.style.whiteSpace = 'nowrap';
+        roleLabel.style.boxShadow = '0 2px 6px rgba(0,0,0,0.25)';
+        roleLabel.style.border = '1px solid rgba(255,255,255,0.4)';
+        roleLabel.innerText = isPairSource ? `ต้นทาง · ${tr.trCode}` : `ปลายทาง · ${tr.trCode}`;
+        el.appendChild(roleLabel);
+      }
 
       const pinInner = document.createElement('div');
       pinInner.className = 'custom-map-marker-pin';
-      pinInner.style.width = '34px';
-      pinInner.style.height = '34px';
+      pinInner.style.width = matchedMapPair ? '38px' : '34px';
+      pinInner.style.height = matchedMapPair ? '38px' : '34px';
       pinInner.style.borderRadius = '50%';
       pinInner.style.backgroundColor = bgColor;
-      pinInner.style.border = `2px solid ${borderColor}`;
+      pinInner.style.border = matchedMapPair ? `3px solid #ffffff` : `2px solid ${borderColor}`;
       pinInner.style.color = '#ffffff';
       pinInner.style.display = 'flex';
       pinInner.style.alignItems = 'center';
@@ -172,7 +280,9 @@ function MapLibreContainer({
       pinInner.style.fontSize = '11px';
       pinInner.style.fontWeight = 'bold';
       pinInner.style.fontFamily = 'monospace';
-      pinInner.style.boxShadow = '0 4px 10px rgba(0,0,0,0.25)';
+      pinInner.style.boxShadow = matchedMapPair
+        ? `0 0 0 2px ${borderColor}, 0 6px 14px rgba(0,0,0,0.3)`
+        : '0 4px 10px rgba(0,0,0,0.25)';
       pinInner.style.cursor = 'pointer';
       pinInner.style.transition = 'transform 0.15s ease-in-out';
       pinInner.title = `PEA: ${tr.trCode} (${tr.ratedKva} kVA) - ${tr.feaOffice}`;
@@ -188,15 +298,28 @@ function MapLibreContainer({
       el.appendChild(pinInner);
 
       // Construct Popup Content Element
-      const recommendedKva = evalRes.recommendedKva ?? '-';
       const currentLoad = format2Decimals(tr.year3LoadPct);
-      const newLoad = evalRes.newLoadPct != null ? format2Decimals(evalRes.newLoadPct) : '-';
+      const displayNewKva = isPairSource
+        ? (matchedMapPair?.recommendedKva ?? matchedMapPair?.targetTr.ratedKva ?? '-')
+        : isPairTarget
+          ? matchedMapPair!.sourceTr.ratedKva
+          : (evalRes.recommendedKva ?? '-');
+      const displayNewLoad = isPairSource
+        ? (matchedMapPair?.sourceNewLoadPct != null ? `${format2Decimals(matchedMapPair.sourceNewLoadPct)}%` : '-')
+        : isPairTarget
+          ? `${format2Decimals(matchedMapPair!.targetNewLoadPct)}%`
+          : (evalRes.isEligible && evalRes.newLoadPct != null ? `${format2Decimals(evalRes.newLoadPct)}%` : '-');
+      const showSwapSummary = isPairSource || isPairTarget || evalRes.isEligible;
 
-      const tagHtml = evalRes.isEligible
-        ? `<span class="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">เข้าเกณฑ์ Rightsizing</span>`
-        : (isOverloaded
-            ? `<span class="text-[11px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">หม้อแปลงโหลดเกิน (&gt;80%)</span>`
-            : `<span class="text-[11px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">หม้อแปลงปกติ</span>`);
+      const tagHtml = isPairSource
+        ? `<span class="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">หม้อแปลงต้นทาง (จับคู่)</span>`
+        : isPairTarget
+          ? `<span class="text-[11px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">หม้อแปลงปลายทาง (โหลดเกิน)</span>`
+          : evalRes.isEligible
+            ? `<span class="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">เข้าเกณฑ์ Rightsizing</span>`
+            : (isOverloaded
+                ? `<span class="text-[11px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">หม้อแปลงโหลดเกิน (&gt;80%)</span>`
+                : `<span class="text-[11px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">หม้อแปลงปกติ</span>`);
 
       const popupNode = document.createElement('div');
       popupNode.className = 'p-1 text-slate-800 font-sans min-w-[240px]';
@@ -218,8 +341,8 @@ function MapLibreContainer({
           <div class="flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-200">
             <span class="text-slate-600 text-[11px]">ขนาดพิกัด (kVA):</span>
             <span class="font-bold text-slate-800 font-mono flex items-center gap-1">
-              ${evalRes.isEligible
-                ? `<span class="text-slate-400 line-through">${tr.ratedKva} kVA</span><span class="text-emerald-700 font-extrabold">➔ ${recommendedKva} kVA</span>`
+              ${showSwapSummary
+                ? `<span class="text-slate-400 line-through">${tr.ratedKva} kVA</span><span class="${isPairTarget ? 'text-rose-700' : 'text-emerald-700'} font-extrabold">➔ ${displayNewKva} kVA</span>`
                 : `<span class="text-rose-700 font-extrabold">${tr.ratedKva} kVA</span>`}
             </span>
           </div>
@@ -229,12 +352,13 @@ function MapLibreContainer({
               <div class="text-[10px] text-amber-800 font-semibold">โหลดปัจจุบัน</div>
               <div class="text-xs font-bold text-amber-900 font-mono mt-0.5">${currentLoad}%</div>
             </div>
-            <div class="${evalRes.isEligible ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'} p-2 rounded-lg border">
-              <div class="text-[10px] ${evalRes.isEligible ? 'text-emerald-800' : 'text-slate-600'} font-semibold">% โหลดใหม่</div>
-              <div class="text-xs font-bold ${evalRes.isEligible ? 'text-emerald-900' : 'text-slate-700'} font-mono mt-0.5">${evalRes.isEligible ? `${newLoad}%` : '-'}</div>
+            <div class="${showSwapSummary ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'} p-2 rounded-lg border">
+              <div class="text-[10px] ${showSwapSummary ? 'text-emerald-800' : 'text-slate-600'} font-semibold">% โหลดใหม่</div>
+              <div class="text-xs font-bold ${showSwapSummary ? 'text-emerald-900' : 'text-slate-700'} font-mono mt-0.5">${showSwapSummary ? displayNewLoad : '-'}</div>
             </div>
           </div>
 
+          ${matchedMapPair && matchedMapPair.distanceKm !== null ? `<div class="text-[10px] text-indigo-700 font-semibold pt-0.5">↔ ระยะห่างคู่จับคู่: ${matchedMapPair.distanceKm} km</div>` : ''}
           ${tr.location ? `<div class="text-[10px] text-slate-500 truncate pt-0.5">📍 ${tr.location}</div>` : ''}
         </div>
 
@@ -270,7 +394,7 @@ function MapLibreContainer({
 
       markersRef.current.push(marker);
     });
-  }, [transformers, mapOffice, mapRating, mapSearchQuery, focusedMapTrId, onSelectTransformer]);
+  }, [transformers, mapOffice, mapRating, mapSearchQuery, focusedMapTrId, matchedMapPair, onSelectTransformer]);
 
   return <div ref={mapContainerRef} style={{ width: '100%', height: '100%' }} className="rounded-xl overflow-hidden shadow-inner border border-slate-200" />;
 }
@@ -298,8 +422,10 @@ export default function App() {
   const [selectedPrior1Tab, setSelectedPrior1Tab] = useState<string>('ข้อมูล 1 ปีก่อน');
   const [selectedPrior2Tab, setSelectedPrior2Tab] = useState<string>('ข้อมูล 2 ปีก่อน');
 
-  // Google Workspace OAuth State
+  // Auth & Google Workspace OAuth State
+  const [authReady, setAuthReady] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [employeeProfile, setEmployeeProfile] = useState<EmployeeProfile | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [spreadsheetMeta, setSpreadsheetMeta] = useState<SpreadsheetInfo | null>(null);
@@ -322,22 +448,26 @@ export default function App() {
     const data = generateInitialTransformers();
     setTransformers(data);
 
-    // 2. Setup Google Workspace Auth listener
-    const unsubscribe = initAuth(
-      (user, token) => {
-        setCurrentUser(user);
-        setAccessToken(token);
-        // Automatically sync from Google Sheets ID 1dKqK6soiSHHnaqemJbr8GCHCv7or4Ro8Htess1g-ovw
-        handleSyncGoogleSheet(token);
-      },
-      () => {
-        setCurrentUser(null);
-        setAccessToken(null);
-      }
-    );
+    // 2. Setup Firebase Auth gate listener
+    const unsubscribe = subscribeAuthState(async ({ authReady: ready, user, accessToken: token }) => {
+      setAuthReady(ready);
+      setCurrentUser(user);
+      setAccessToken(token);
 
-    // Attempt initial sync
-    handleSyncGoogleSheet();
+      if (user) {
+        try {
+          const profile = await fetchUserProfile(user.uid);
+          if (profile) {
+            setEmployeeProfile(profile);
+          }
+        } catch (err) {
+          console.error('Failed to load user profile:', err);
+        }
+        handleSyncGoogleSheet(token || undefined);
+      } else {
+        setEmployeeProfile(null);
+      }
+    });
 
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
@@ -422,8 +552,10 @@ export default function App() {
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number }>({ lat: 6.845, lng: 101.233 });
   const [mapZoom, setMapZoom] = useState<number>(9);
   const [focusedMapTrId, setFocusedMapTrId] = useState<string | null>(null);
+  const [matchedMapPair, setMatchedMapPair] = useState<MatchedMapPair | null>(null);
 
   const handleShowTransformerOnMap = (tr: TransformerRecord) => {
+    setMatchedMapPair(null);
     setMapOffice(tr.feaOffice);
     setMapRating('all');
     setMapSearchQuery(tr.trCode);
@@ -438,6 +570,61 @@ export default function App() {
       setMapCenter({ lat: 6.845, lng: 101.233 });
       setMapZoom(12);
     }
+    setActiveTab('map');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleShowMatchedPairOnMap = (
+    pair: {
+      sourceTr: TransformerRecord;
+      targetTr: TransformerRecord;
+      sourceEval: { recommendedKva: number | null; newLoadPct: number | null };
+      targetNewLoadPct: number;
+      distanceKm: number | null;
+      matchTier: 'office34' | 'hub13';
+    },
+    clickedRole: 'source' | 'target'
+  ) => {
+    const clickedTr = clickedRole === 'source' ? pair.sourceTr : pair.targetTr;
+    setMatchedMapPair({
+      sourceTr: pair.sourceTr,
+      targetTr: pair.targetTr,
+      clickedRole,
+      recommendedKva: pair.sourceEval.recommendedKva,
+      sourceNewLoadPct: pair.sourceEval.newLoadPct,
+      targetNewLoadPct: pair.targetNewLoadPct,
+      distanceKm: pair.distanceKm,
+      matchTier: pair.matchTier
+    });
+
+    setMapOffice(pair.sourceTr.feaOffice === pair.targetTr.feaOffice ? clickedTr.feaOffice : 'all');
+    setMapRating('all');
+    setMapSearchQuery('');
+    setFocusedMapTrId(clickedTr.id);
+
+    const lat1 = Number((pair.sourceTr as any).latitude);
+    const lng1 = Number((pair.sourceTr as any).longitude);
+    const lat2 = Number((pair.targetTr as any).latitude);
+    const lng2 = Number((pair.targetTr as any).longitude);
+    const has1 = Boolean((pair.sourceTr as any).latitude && (pair.sourceTr as any).longitude && !isNaN(lat1) && !isNaN(lng1));
+    const has2 = Boolean((pair.targetTr as any).latitude && (pair.targetTr as any).longitude && !isNaN(lat2) && !isNaN(lng2));
+
+    if (has1 && has2) {
+      setMapCenter({ lat: (lat1 + lat2) / 2, lng: (lng1 + lng2) / 2 });
+      setMapZoom(13);
+    } else if (clickedRole === 'source' && has1) {
+      setMapCenter({ lat: lat1, lng: lng1 });
+      setMapZoom(16);
+    } else if (clickedRole === 'target' && has2) {
+      setMapCenter({ lat: lat2, lng: lng2 });
+      setMapZoom(16);
+    } else {
+      const fallbackLat = has1 ? lat1 : (has2 ? lat2 : 6.845);
+      const fallbackLng = has1 ? lng1 : (has2 ? lng2 : 101.233);
+      setMapCenter({ lat: fallbackLat, lng: fallbackLng });
+      setMapZoom(has1 || has2 ? 14 : 12);
+    }
+
     setActiveTab('map');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -490,9 +677,9 @@ export default function App() {
   const [matchSourceCondition, setMatchSourceCondition] = useState<'rightsizing' | 'currentUnder30'>('rightsizing');
   const [matchTierFilter, setMatchTierFilter] = useState<'all' | 'office34' | 'hub13'>('all');
 
-  // Helper function to verify if new load percentage falls within 30% - 50%
+  // Helper function to verify if new load percentage is strictly below 50% (< 50%)
   const isInMatchLoadRange = (loadPct: number): boolean => {
-    return loadPct >= 30 && loadPct <= 50;
+    return loadPct < 50;
   };
 
   // Compute TR Matching pairs (Two-Tier, No Duplicates):
@@ -526,7 +713,8 @@ export default function App() {
           eligibleList.push({ tr, evalRes, hub });
         }
       } else {
-        if (!isExcludedLocation(tr.location) && tr.year3LoadPct < 30 && tr.ratedKva > 50) {
+        // โหมดโหลดปีปัจจุบัน < 30%: พิจารณาเฉพาะข้อมูลโหลดในปีปัจจุบัน (year3LoadPct) เท่านั้น ไม่ใช้ข้อมูลย้อนหลัง 1-2 ปี
+        if (!isExcludedLocation(tr.location) && !isNaN(tr.year3LoadPct) && tr.year3LoadPct < 30 && tr.ratedKva > 50) {
           const currentLoadKva = Number(((tr.year3LoadPct / 100) * tr.ratedKva).toFixed(2));
           eligibleList.push({
             tr,
@@ -543,7 +731,7 @@ export default function App() {
         }
       }
 
-      if (tr.year3LoadPct > 80 && tr.ratedKva >= 50 && hasAllThreePhaseCurrents(tr)) {
+      if (!isNaN(tr.year3LoadPct) && tr.year3LoadPct > 80 && tr.ratedKva >= 50 && hasAllThreePhaseCurrents(tr)) {
         overloadedList.push({ tr, hub });
       }
     });
@@ -564,71 +752,166 @@ export default function App() {
       return Number(d.toFixed(2));
     };
 
-    const usedSourceIds = new Set<string>();
-    const usedTargetIds = new Set<string>();
+    const solveMinCostMaxMatching = <S, T>(
+      sources: S[],
+      targets: T[],
+      getEdgeCost: (s: S, t: T) => number | null
+    ): [number, number][] => {
+      const n = sources.length;
+      const m = targets.length;
+      if (n === 0 || m === 0) return [];
 
-    const findBestMatchForSource = (
-      sourceTr: TransformerRecord,
-      sourceEval: any,
-      sourceHub: string,
-      tier: 'office34' | 'hub13'
-    ) => {
+      const adj: { j: number; cost: number }[][] = Array.from({ length: n }, () => []);
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < m; j++) {
+          const c = getEdgeCost(sources[i], targets[j]);
+          if (c !== null) {
+            adj[i].push({ j, cost: c });
+          }
+        }
+      }
+
+      const matchS = new Array<number>(n).fill(-1);
+      const matchT = new Array<number>(m).fill(-1);
+
+      while (true) {
+        const dist = new Array<number>(n + m).fill(Infinity);
+        const parentNode = new Array<number>(n + m).fill(-1);
+        const inQueue = new Array<boolean>(n + m).fill(false);
+        const queue: number[] = [];
+
+        for (let i = 0; i < n; i++) {
+          if (matchS[i] === -1 && adj[i].length > 0) {
+            dist[i] = 0;
+            queue.push(i);
+            inQueue[i] = true;
+          }
+        }
+
+        let bestEndT = -1;
+        let bestEndCost = Infinity;
+
+        while (queue.length > 0) {
+          const u = queue.shift()!;
+          inQueue[u] = false;
+          if (u < n) {
+            for (const { j, cost } of adj[u]) {
+              if (matchS[u] === j) continue;
+              const v = n + j;
+              const nd = dist[u] + cost;
+              if (nd < dist[v]) {
+                dist[v] = nd;
+                parentNode[v] = u;
+                if (matchT[j] === -1) {
+                  if (nd < bestEndCost) {
+                    bestEndCost = nd;
+                    bestEndT = j;
+                  }
+                } else if (!inQueue[v]) {
+                  queue.push(v);
+                  inQueue[v] = true;
+                }
+              }
+            }
+          } else {
+            const j = u - n;
+            const i = matchT[j];
+            if (i !== -1) {
+              let edgeCost = 0;
+              for (const e of adj[i]) {
+                if (e.j === j) {
+                  edgeCost = e.cost;
+                  break;
+                }
+              }
+              const nd = dist[u] - edgeCost;
+              if (nd < dist[i]) {
+                dist[i] = nd;
+                parentNode[i] = u;
+                if (!inQueue[i]) {
+                  queue.push(i);
+                  inQueue[i] = true;
+                }
+              }
+            }
+          }
+        }
+
+        if (bestEndT === -1) break;
+
+        let cur = n + bestEndT;
+        while (cur !== -1) {
+          const prev = parentNode[cur];
+          if (cur >= n && prev !== -1) {
+            const j = cur - n;
+            const i = prev;
+            matchS[i] = j;
+            matchT[j] = i;
+          }
+          cur = prev;
+        }
+      }
+
+      const result: [number, number][] = [];
+      for (let i = 0; i < n; i++) {
+        if (matchS[i] !== -1) result.push([i, matchS[i]]);
+      }
+      return result;
+    };
+
+    const getMatchEdgeCost = (
+      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string },
+      targetItem: { tr: TransformerRecord; hub: string }
+    ): number | null => {
+      const sourceTr = sourceItem.tr;
+      const sourceEval = sourceItem.evalRes;
+      const t = targetItem.tr;
+
+      if (t.id === sourceTr.id) return null;
       if (mode === 'rightsizing' && !sourceEval.recommendedKva) return null;
 
       const sourceActualKva = (sourceTr.year3LoadPct / 100) * sourceTr.ratedKva;
 
-      const candidates = overloadedList
-        .filter(({ tr: t, hub: tHub }) => {
-          if (usedTargetIds.has(t.id)) return false;
-          if (t.id === sourceTr.id) return false;
+      if (mode === 'rightsizing') {
+        if (t.ratedKva !== sourceEval.recommendedKva) return null;
+      } else {
+        if (t.ratedKva >= sourceTr.ratedKva) return null;
+        const newSourceLoadPct = Number(((sourceActualKva / t.ratedKva) * 100).toFixed(2));
+        if (!isInMatchLoadRange(newSourceLoadPct)) return null;
+      }
 
-          if (mode === 'rightsizing') {
-            if (t.ratedKva !== sourceEval.recommendedKva) return false;
-          } else {
-            if (t.ratedKva >= sourceTr.ratedKva) return false;
-            const newSourceLoadPct = Number(((sourceActualKva / t.ratedKva) * 100).toFixed(2));
-            if (!isInMatchLoadRange(newSourceLoadPct)) return false;
-          }
+      const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
+      const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
+      if (!isInMatchLoadRange(newTargetLoadPct)) return null;
 
-          if (tier === 'office34') {
-            if (t.feaOffice !== sourceTr.feaOffice) return false;
-          } else {
-            if (tHub !== sourceHub) return false;
-          }
+      const dist = calculateDistanceKm(
+        (sourceTr as any).latitude,
+        (sourceTr as any).longitude,
+        (t as any).latitude,
+        (t as any).longitude
+      );
+      const baseCost = dist !== null ? dist : 999999;
+      return baseCost - t.year3LoadPct * 0.00001; // Closest distance first, higher overloaded % tie-breaker
+    };
 
-          const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
-          const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-          return isInMatchLoadRange(newTargetLoadPct);
-        })
-        .map(({ tr: t }) => {
-          const dist = calculateDistanceKm(
-            (sourceTr as any).latitude,
-            (sourceTr as any).longitude,
-            (t as any).latitude,
-            (t as any).longitude
-          );
-          return {
-            targetTr: t,
-            dist: dist !== null ? dist : Infinity
-          };
-        });
+    const buildMatchRecord = (
+      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string },
+      targetItem: { tr: TransformerRecord; hub: string },
+      tier: 'office34' | 'hub13'
+    ) => {
+      const sourceTr = sourceItem.tr;
+      const sourceEval = sourceItem.evalRes;
+      const matchedTarget = targetItem.tr;
 
-      candidates.sort((a, b) => {
-        if (a.dist !== b.dist) {
-          return a.dist - b.dist; // Closest distance first
-        }
-        return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct; // Highest load % tie breaker
-      });
-
-      if (candidates.length === 0) return null;
-
-      const matchedTarget = candidates[0].targetTr;
-      usedSourceIds.add(sourceTr.id);
-      usedTargetIds.add(matchedTarget.id);
-
+      const sourceActualKva = (sourceTr.year3LoadPct / 100) * sourceTr.ratedKva;
       const targetActualKva = (matchedTarget.year3LoadPct / 100) * matchedTarget.ratedKva;
       const targetNewLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-      const distanceKm = candidates[0].dist !== Infinity ? candidates[0].dist : null;
+      const distanceKm = calculateDistanceKm(
+        (sourceTr as any).latitude,
+        (sourceTr as any).longitude,
+        (matchedTarget as any).latitude,
+        (matchedTarget as any).longitude
+      );
 
       const resolvedSourceEval =
         mode === 'rightsizing'
@@ -641,7 +924,7 @@ export default function App() {
 
       return {
         office: sourceTr.feaOffice,
-        hubOffice: sourceHub,
+        hubOffice: sourceItem.hub,
         matchTier: tier,
         sourceTr,
         sourceEval: resolvedSourceEval,
@@ -651,18 +934,52 @@ export default function App() {
       };
     };
 
-    // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน
-    eligibleList.forEach(({ tr: sourceTr, evalRes: sourceEval, hub }) => {
-      if (usedSourceIds.has(sourceTr.id)) return;
-      const match = findBestMatchForSource(sourceTr, sourceEval, hub, 'office34');
-      if (match) matches.push(match);
+    const usedSourceIds = new Set<string>();
+    const usedTargetIds = new Set<string>();
+
+    // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน (เพิ่มจำนวนคู่ภายใน กฟฟ. สูงสุดและระยะใกล้ที่สุด)
+    const distinctOffices = Array.from(new Set(eligibleList.map(e => e.tr.feaOffice)));
+    const tier1Matches: typeof matches = [];
+    distinctOffices.forEach(officeName => {
+      const officeSources = eligibleList.filter(e => e.tr.feaOffice === officeName);
+      const officeTargets = overloadedList.filter(t => t.tr.feaOffice === officeName);
+      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getMatchEdgeCost);
+      pairs.forEach(([si, ti]) => {
+        const sItem = officeSources[si];
+        const tItem = officeTargets[ti];
+        usedSourceIds.add(sItem.tr.id);
+        usedTargetIds.add(tItem.tr.id);
+        tier1Matches.push(buildMatchRecord(sItem, tItem, 'office34'));
+      });
     });
 
-    // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือมาจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน
-    eligibleList.forEach(({ tr: sourceTr, evalRes: sourceEval, hub }) => {
-      if (usedSourceIds.has(sourceTr.id)) return;
-      const match = findBestMatchForSource(sourceTr, sourceEval, hub, 'hub13');
-      if (match) matches.push(match);
+    // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือจาก Pass 1 มาจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน
+    const remainingSources = eligibleList.filter(e => !usedSourceIds.has(e.tr.id));
+    const distinctHubs = Array.from(new Set(remainingSources.map(e => e.hub)));
+    const tier2Matches: typeof matches = [];
+    distinctHubs.forEach(hubName => {
+      const hubSources = remainingSources.filter(e => e.hub === hubName && !usedSourceIds.has(e.tr.id));
+      const hubTargets = overloadedList.filter(t => t.hub === hubName && !usedTargetIds.has(t.tr.id));
+      const pairs = solveMinCostMaxMatching(hubSources, hubTargets, getMatchEdgeCost);
+      pairs.forEach(([si, ti]) => {
+        const sItem = hubSources[si];
+        const tItem = hubTargets[ti];
+        usedSourceIds.add(sItem.tr.id);
+        usedTargetIds.add(tItem.tr.id);
+        tier2Matches.push(buildMatchRecord(sItem, tItem, 'hub13'));
+      });
+    });
+
+    matches.push(...tier1Matches, ...tier2Matches);
+    // จัดเรียงผลลัพธ์ในหน้า TR Matching โดยให้หม้อแปลงปลายทาง (โหลดเกิน >80%) ที่มี % โหลดปัจจุบันมากสุดขึ้นก่อน
+    matches.sort((a, b) => {
+      if (b.targetTr.year3LoadPct !== a.targetTr.year3LoadPct) {
+        return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct;
+      }
+      if (a.matchTier !== b.matchTier) {
+        return a.matchTier === 'office34' ? -1 : 1;
+      }
+      return (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity);
     });
 
     return matches;
@@ -967,11 +1284,8 @@ export default function App() {
     const foundIcIdx = headerCols.findIndex(c => /^ic$/i.test(c.trim()));
     const colIcIndex = foundIcIdx !== -1 ? foundIcIdx : (headerCols.length > 7 ? 7 : -1);
 
-    let colY2Index = headerCols.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
-    if (colY2Index === -1) colY2Index = 6;
-
-    let colY1Index = headerCols.findIndex(c => /2.*ปี|y1|load.*1|โหลด.*1|ปี.*1/i.test(c));
-    if (colY1Index === -1) colY1Index = 5;
+    const colY2Index = headerCols.findIndex(c => /1.*ปี|y2|load.*2|โหลด.*2|ปี.*2/i.test(c));
+    const colY1Index = headerCols.findIndex(c => /2.*ปี|y1|load.*1|โหลด.*1|ปี.*1/i.test(c));
 
     // Extract lookup maps from historical sheets if provided
     const prior1Map = prior1Text ? extractLoadMapFromSheet(prior1Text) : new Map<string, number>();
@@ -1057,22 +1371,24 @@ export default function App() {
           yCurrent = val;
         }
       }
-      if (isNaN(yCurrent) || !yCurrent) {
-        yCurrent = Number((16 + ((i + 4) % 13)).toFixed(2));
+      if (isNaN(yCurrent)) {
+        yCurrent = 0;
       }
 
       // 2. Backward Analysis 1 year prior (วิเคราะห์ย้อนกลับ: จากชีท ข้อมูล 1 ปีก่อน คอลัมน์ E แมปด้วย PEA หม้อแปลง)
-      let y1Ago = getHistoricalVal(prior1Map, trCode, rawCode);
-      if (y1Ago === undefined) {
-        const fromBase = colY2Index < cols.length ? Number(cols[colY2Index]?.replace(/[^0-9.]/g, '')) : NaN;
-        y1Ago = !isNaN(fromBase) && fromBase > 0 ? Number(fromBase.toFixed(2)) : Number((14 + ((i + 2) % 15)).toFixed(2));
+      let y1Ago: number | null = getHistoricalVal(prior1Map, trCode, rawCode) ?? null;
+      if (y1Ago === null && colY2Index !== -1 && colY2Index < cols.length && cols[colY2Index] !== undefined && cols[colY2Index].trim() !== '') {
+        const fromBaseStr = cols[colY2Index].replace(/[^0-9.]/g, '');
+        const fromBase = Number(fromBaseStr);
+        if (!isNaN(fromBase) && fromBaseStr.length > 0) y1Ago = Number(fromBase.toFixed(2));
       }
 
       // 3. Backward Analysis 2 years prior (วิเคราะห์ย้อนกลับ: จากชีท ข้อมูล 2 ปีก่อน คอลัมน์ E แมปด้วย PEA หม้อแปลง)
-      let y2Ago = getHistoricalVal(prior2Map, trCode, rawCode);
-      if (y2Ago === undefined) {
-        const fromBase = colY1Index < cols.length ? Number(cols[colY1Index]?.replace(/[^0-9.]/g, '')) : NaN;
-        y2Ago = !isNaN(fromBase) && fromBase > 0 ? Number(fromBase.toFixed(2)) : Number((15 + (i % 14)).toFixed(2));
+      let y2Ago: number | null = getHistoricalVal(prior2Map, trCode, rawCode) ?? null;
+      if (y2Ago === null && colY1Index !== -1 && colY1Index < cols.length && cols[colY1Index] !== undefined && cols[colY1Index].trim() !== '') {
+        const fromBaseStr = cols[colY1Index].replace(/[^0-9.]/g, '');
+        const fromBase = Number(fromBaseStr);
+        if (!isNaN(fromBase) && fromBaseStr.length > 0) y2Ago = Number(fromBase.toFixed(2));
       }
 
       // AH is index 33, AI is index 34
@@ -1111,7 +1427,7 @@ export default function App() {
         latitude: !isNaN(lat!) ? lat : undefined,
         longitude: !isNaN(lng!) ? lng : undefined,
         installationDate: '2022-01-01',
-        status: (!isExcludedLocation(locationVal) && y2Ago < 30 && y1Ago < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal)) ? 'Target Rightsizing' : 'Normal'
+        status: (!isExcludedLocation(locationVal) && y2Ago !== null && y1Ago !== null && y2Ago < 30 && y1Ago < 30 && yCurrent < 30 && [100, 160, 250].includes(kvaVal)) ? 'Target Rightsizing' : 'Normal'
       });
     }
 
@@ -1138,19 +1454,21 @@ export default function App() {
       }
     } catch (err: any) {
       console.error('Google Sign-In failed', err);
-      alert(`การเข้าสู่ระบบ Google ขัดข้อง: ${err?.message || err}`);
+      setSyncStatus(`การเข้าสู่ระบบ Google ขัดข้อง: ${err?.message || err}`);
+      throw err;
     } finally {
       setIsLoggingIn(false);
     }
   };
 
-  // Google Sign-Out handler
+  // Sign-Out handler
   const handleGoogleLogout = async () => {
     await logout();
     setCurrentUser(null);
+    setEmployeeProfile(null);
     setAccessToken(null);
     setSpreadsheetMeta(null);
-    setSyncStatus('ออกจากระบบ Google เรียบร้อยแล้ว');
+    setSyncStatus('ออกจากระบบเรียบร้อยแล้ว');
   };
 
   // Google Sheets Sync handler:
@@ -1344,8 +1662,32 @@ export default function App() {
 
     setTransformers([newRecord, ...transformers]);
     setShowAddModal(false);
-    alert('เพิ่มข้อมูลหม้อแปลงสำเร็จ');
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 font-['Sarabun',sans-serif]">
+        <div className="flex flex-col items-center gap-3 text-slate-600">
+          <div className="w-11 h-11 rounded-xl bg-emerald-500 flex items-center justify-center shadow-xs">
+            <Zap className="w-6 h-6 text-white animate-pulse" />
+          </div>
+          <p className="text-sm font-medium">กำลังตรวจสอบสิทธิ์การเข้าใช้งาน...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthGateScreen
+        onLoginSuccess={(profile) => {
+          if (profile) setEmployeeProfile(profile);
+        }}
+        onGoogleLogin={handleGoogleLogin}
+        isGoogleLoggingIn={isLoggingIn}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-['Sarabun',sans-serif]">
@@ -1368,34 +1710,31 @@ export default function App() {
           </div>
 
           <div className="flex items-center space-x-2.5">
-            {/* Google Account Login / Status */}
-            {currentUser ? (
-              <div className="flex items-center gap-2 bg-slate-800/90 px-3 py-1.5 rounded-lg border border-slate-700">
-                <div className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-[10px] border border-emerald-500/40">
-                  {currentUser.displayName ? currentUser.displayName[0] : (currentUser.email ? currentUser.email[0].toUpperCase() : 'G')}
-                </div>
-                <div className="text-[11px] leading-tight text-slate-300 hidden md:block max-w-[140px] truncate" title={currentUser.email || ''}>
-                  {currentUser.email}
-                </div>
-                <button
-                  onClick={handleGoogleLogout}
-                  className="text-slate-400 hover:text-rose-400 text-[11px] px-1 py-0.5 rounded cursor-pointer transition-colors"
-                  title="ออกจากระบบ Google"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                </button>
+            {/* Authenticated Employee / Google User Badge + Logout */}
+            <div className="flex items-center gap-2 bg-slate-800/90 px-3 py-1.5 rounded-lg border border-slate-700">
+              <div className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-[10px] border border-emerald-500/40 shrink-0">
+                {employeeProfile?.fullName
+                  ? employeeProfile.fullName[0]
+                  : currentUser.displayName
+                    ? currentUser.displayName[0]
+                    : currentUser.email
+                      ? currentUser.email[0].toUpperCase()
+                      : 'U'}
               </div>
-            ) : (
+              <div className="text-[11px] leading-tight text-slate-200 hidden md:block max-w-[180px] truncate" title={employeeProfile ? `${employeeProfile.fullName} (${employeeProfile.employeeId}) · ${employeeProfile.feaOffice}` : (currentUser.email || '')}>
+                {employeeProfile
+                  ? `${employeeProfile.employeeId} · ${employeeProfile.fullName}`
+                  : (currentUser.displayName || currentUser.email)}
+              </div>
               <button
-                onClick={handleGoogleLogin}
-                disabled={isLoggingIn}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow-xs transition-all cursor-pointer disabled:opacity-50"
-                title="เข้าสู่ระบบ Google เพื่อเชื่อมต่อ Google Sheet ID: 1dKqK6soiSHHnaqemJbr8GCHCv7or4Ro8Htess1g-ovw"
+                onClick={handleGoogleLogout}
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-rose-400 text-[11px] font-medium px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+                title="ออกจากระบบ"
               >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{isLoggingIn ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบ Google'}</span>
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">ออกจากระบบ</span>
               </button>
-            )}
+            </div>
 
             <button
               onClick={() => handleSyncGoogleSheet()}
@@ -2000,8 +2339,8 @@ export default function App() {
                             <td className="py-2.5 px-2 text-slate-700 text-xs">{tr.location || '-'}</td>
                             <td className="py-2.5 px-2 text-slate-600 text-xs whitespace-nowrap">{tr.feeder}</td>
                             <td className="py-2.5 px-2 text-center font-bold text-slate-900 font-mono">{tr.ratedKva}</td>
-                            <td className={`py-2.5 px-2 text-center font-mono text-xs ${tr.year1LoadPct < 30 ? 'text-emerald-600 font-semibold' : 'text-slate-600'}`}>{format2Decimals(tr.year1LoadPct)}</td>
-                            <td className={`py-2.5 px-2 text-center font-mono text-xs ${tr.year2LoadPct < 30 ? 'text-emerald-600 font-semibold' : 'text-slate-600'}`}>{format2Decimals(tr.year2LoadPct)}</td>
+                            <td className={`py-2.5 px-2 text-center font-mono text-xs ${tr.year1LoadPct != null && tr.year1LoadPct < 30 ? 'text-emerald-600 font-semibold' : 'text-slate-600'}`}>{format2Decimals(tr.year1LoadPct)}</td>
+                            <td className={`py-2.5 px-2 text-center font-mono text-xs ${tr.year2LoadPct != null && tr.year2LoadPct < 30 ? 'text-emerald-600 font-semibold' : 'text-slate-600'}`}>{format2Decimals(tr.year2LoadPct)}</td>
                             <td className={`py-2.5 px-2 text-center font-mono text-xs bg-indigo-50/50 ${tr.year3LoadPct < 30 ? 'text-indigo-700 font-bold' : 'text-slate-700 font-semibold'}`}>{format2Decimals(tr.year3LoadPct)}</td>
                             <td className="py-2.5 px-2 text-center">
                               {evalRes.isEligible ? (
@@ -2097,6 +2436,7 @@ export default function App() {
                     <div className="mt-5 pt-4 border-t border-slate-100 flex items-center justify-between">
                       <button
                         onClick={() => {
+                          setMatchedMapPair(null);
                           setMapOffice(office);
                           setMapRating('all');
                           setMapSearchQuery('');
@@ -2171,7 +2511,7 @@ export default function App() {
                           </span>
                         </div>
                         <p className="text-xs text-slate-600 mt-1">
-                          พิกัดเดิม: <strong className="text-slate-900">{tr.ratedKva} kVA</strong> | โหลด 3 ปีย้อนหลัง: <span className="font-mono">{tr.year1LoadPct}%, {tr.year2LoadPct}%, {tr.year3LoadPct}%</span>
+                          พิกัดเดิม: <strong className="text-slate-900">{tr.ratedKva} kVA</strong> | โหลด 3 ปีย้อนหลัง: <span className="font-mono">{tr.year1LoadPct != null ? `${format2Decimals(tr.year1LoadPct)}%` : '-'}, {tr.year2LoadPct != null ? `${format2Decimals(tr.year2LoadPct)}%` : '-'}, {format2Decimals(tr.year3LoadPct)}%</span>
                         </p>
                         <p className="text-xs text-emerald-700 font-medium mt-1">
                           👉 คำแนะนำ: ลดขนาดเป็น <strong className="underline">{evalRes.recommendedKva} kVA</strong> (% โหลดใหม่ {evalRes.newLoadPct}%)
@@ -2239,19 +2579,23 @@ export default function App() {
           <div className="space-y-6">
             <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-start justify-between gap-4">
               <div>
-                <h2 className="text-lg font-bold text-slate-900">การจับคู่หม้อแปลงเข้าเกณฑ์ลดขนาดกับหม้อแปลงโหลดเกิน (&gt;80%)</h2>
+                <h2 className="text-lg font-bold text-slate-900">
+                  {matchSourceCondition === 'rightsizing'
+                    ? 'การจับคู่หม้อแปลงเข้าเกณฑ์ลดขนาดกับหม้อแปลงโหลดเกิน (>80%)'
+                    : 'การจับคู่หม้อแปลงจ่ายโหลดปีปัจจุบัน < 30% กับหม้อแปลงโหลดเกิน (>80%)'}
+                </h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                   {matchSourceCondition === 'rightsizing'
                     ? 'นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) '
-                    : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน '}
+                    : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน (พิจารณาเฉพาะข้อมูลโหลดในปีปัจจุบันเท่านั้น) '}
                   ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% (ตั้งแต่ขนาด 50 kVA 3 เฟส ขึ้นไป ที่มีค่ากระแสเฟส Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
                   <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
-                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
-                  <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
+                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้อง{' '}
+                  <span className="font-bold text-indigo-700 font-mono">&lt; 50%</span>
                 </p>
               </div>
               <button
-                onClick={() => exportTRMatchingToExcel(filteredMatches)}
+                onClick={() => exportTRMatchingToExcel(filteredMatches, matchSourceCondition)}
                 className="inline-flex items-center gap-2 h-9 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-xs transition-all cursor-pointer shrink-0 self-start"
               >
                 <Download className="w-4 h-4" />
@@ -2420,7 +2764,7 @@ export default function App() {
                   </span>
                   <span className="text-slate-300">|</span>
                   <span>
-                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong>
+                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">&lt; 50%</strong>
                   </span>
                 </div>
                 <button
@@ -2449,7 +2793,9 @@ export default function App() {
                       <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
                         หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด / Rightsizing)' : '(โหลดปีปัจจุบัน < 30%)'}
                       </th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">พิกัดเดิม / แนะนำ (kVA)</th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
+                        {matchSourceCondition === 'rightsizing' ? 'พิกัดเดิม / แนะนำ (kVA)' : 'พิกัดเดิม / สับเปลี่ยน (kVA)'}
+                      </th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">โหลดปัจจุบัน (%)</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-rose-50/70 text-rose-900">
                         หม้อแปลงปลายทาง<br />(โหลดเกิน &gt;80%)
@@ -2496,9 +2842,14 @@ export default function App() {
                           </td>
                           <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
                             <button
-                              onClick={() => handleShowTransformerOnMap(sourceTr)}
+                              onClick={() =>
+                                handleShowMatchedPairOnMap(
+                                  { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
+                                  'source'
+                                )
+                              }
                               className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
-                              title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
+                              title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
                             >
                               <span>{sourceTr.trCode}</span>
                               <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
@@ -2516,9 +2867,14 @@ export default function App() {
                           </td>
                           <td className="py-3 px-3 font-mono font-bold text-rose-700 text-xs whitespace-nowrap bg-rose-50/30">
                             <button
-                              onClick={() => handleShowTransformerOnMap(targetTr)}
+                              onClick={() =>
+                                handleShowMatchedPairOnMap(
+                                  { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
+                                  'target'
+                                )
+                              }
                               className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-900 hover:underline cursor-pointer group"
-                              title="กดเพื่อดูตำแหน่งพิกัดหม้อแปลงปลายทางบนแผนที่"
+                              title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
                             >
                               <span>{targetTr.trCode}</span>
                               <ExternalLink className="w-3.5 h-3.5 text-rose-500 group-hover:text-rose-800 transition-colors" />
@@ -2591,6 +2947,90 @@ export default function App() {
               </div>
             </div>
 
+            {matchedMapPair && (
+              <div className="bg-indigo-50/80 rounded-xl p-4 border border-indigo-200 shadow-xs flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-indigo-900">
+                    <Shuffle className="w-4 h-4 text-indigo-600" />
+                    <span>แสดงตำแหน่งคู่จับคู่ TR Matching บนแผนที่</span>
+                    <span className="px-2 py-0.5 rounded bg-white text-indigo-700 border border-indigo-200 font-mono text-[11px]">
+                      ระยะห่าง: {matchedMapPair.distanceKm !== null ? `${matchedMapPair.distanceKm} km` : 'ไม่พบพิกัดครบทั้ง 2 เครื่อง'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFocusedMapTrId(matchedMapPair.sourceTr.id);
+                        const lat = Number((matchedMapPair.sourceTr as any).latitude);
+                        const lng = Number((matchedMapPair.sourceTr as any).longitude);
+                        if ((matchedMapPair.sourceTr as any).latitude && (matchedMapPair.sourceTr as any).longitude && !isNaN(lat) && !isNaN(lng)) {
+                          setMapCenter({ lat, lng });
+                          setMapZoom(16);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 font-medium cursor-pointer transition-colors"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-600"></span>
+                      <span>ต้นทาง:</span>
+                      <strong className="font-mono">{matchedMapPair.sourceTr.trCode}</strong>
+                      <span className="text-[11px] text-emerald-800">
+                        ({matchedMapPair.sourceTr.feaOffice} · {matchedMapPair.sourceTr.ratedKva} ➔ {matchedMapPair.recommendedKva ?? matchedMapPair.targetTr.ratedKva} kVA)
+                      </span>
+                    </button>
+                    <span className="text-indigo-500 font-bold">↔</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFocusedMapTrId(matchedMapPair.targetTr.id);
+                        const lat = Number((matchedMapPair.targetTr as any).latitude);
+                        const lng = Number((matchedMapPair.targetTr as any).longitude);
+                        if ((matchedMapPair.targetTr as any).latitude && (matchedMapPair.targetTr as any).longitude && !isNaN(lat) && !isNaN(lng)) {
+                          setMapCenter({ lat, lng });
+                          setMapZoom(16);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-900 border border-rose-300 font-medium cursor-pointer transition-colors"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-rose-600"></span>
+                      <span>ปลายทาง:</span>
+                      <strong className="font-mono">{matchedMapPair.targetTr.trCode}</strong>
+                      <span className="text-[11px] text-rose-800">
+                        ({matchedMapPair.targetTr.feaOffice} · {matchedMapPair.targetTr.ratedKva} ➔ {matchedMapPair.sourceTr.ratedKva} kVA)
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('trmatching');
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-indigo-700 bg-white hover:bg-indigo-50 border border-indigo-200 rounded-lg transition-colors cursor-pointer"
+                  >
+                    กลับหน้า TR Matching
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatchedMapPair(null);
+                      setFocusedMapTrId(null);
+                      setMapSearchQuery('');
+                      setMapOffice('all');
+                      setMapRating('all');
+                      setMapCenter({ lat: 6.845, lng: 101.233 });
+                      setMapZoom(9);
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors cursor-pointer"
+                  >
+                    แสดงหม้อแปลงทั้งหมด
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Filter Toolbar */}
             <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto flex-1">
@@ -2601,6 +3041,7 @@ export default function App() {
                     placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., สถานที่..."
                     value={mapSearchQuery}
                     onChange={(e) => {
+                      setMatchedMapPair(null);
                       setFocusedMapTrId(null);
                       setMapSearchQuery(e.target.value);
                     }}
@@ -2611,6 +3052,7 @@ export default function App() {
                 <select
                   value={mapOffice}
                   onChange={(e) => {
+                    setMatchedMapPair(null);
                     setFocusedMapTrId(null);
                     setMapOffice(e.target.value);
                   }}
@@ -2625,6 +3067,7 @@ export default function App() {
                 <select
                   value={mapRating}
                   onChange={(e) => {
+                    setMatchedMapPair(null);
                     setFocusedMapTrId(null);
                     setMapRating(e.target.value);
                   }}
@@ -2637,9 +3080,10 @@ export default function App() {
                   <option value="250">พิกัด 250 kVA</option>
                 </select>
 
-                {(mapSearchQuery || mapOffice !== 'all' || mapRating !== 'all') && (
+                {(matchedMapPair || mapSearchQuery || mapOffice !== 'all' || mapRating !== 'all') && (
                   <button
                     onClick={() => {
+                      setMatchedMapPair(null);
                       setFocusedMapTrId(null);
                       setMapSearchQuery('');
                       setMapOffice('all');
@@ -2655,6 +3099,7 @@ export default function App() {
 
                 <button
                   onClick={() => {
+                    setMatchedMapPair(null);
                     const q = mapSearchQuery.toLowerCase().trim();
                     const officeFilter = mapOffice !== 'all' ? mapOffice : null;
 
@@ -2698,6 +3143,17 @@ export default function App() {
               </div>
 
               {(() => {
+                if (matchedMapPair) {
+                  const pairWithCoords = [matchedMapPair.sourceTr, matchedMapPair.targetTr].filter(
+                    tr => (tr as any).latitude && (tr as any).longitude
+                  ).length;
+                  return (
+                    <div className="text-xs text-slate-500 font-medium">
+                      แสดงคู่จับคู่หม้อแปลงต้นทางและปลายทาง <strong className="text-indigo-700 font-mono">2</strong> เครื่อง (มีพิกัด GPS บนแผนที่ <strong className="text-emerald-700 font-mono">{pairWithCoords}</strong> จุด)
+                    </div>
+                  );
+                }
+
                 const filteredMapList = stats.eligibleList.filter(({ tr }) => {
                   if (mapOffice !== 'all' && tr.feaOffice !== mapOffice) return false;
                   if (mapRating !== 'all' && tr.ratedKva !== Number(mapRating)) return false;
@@ -2730,6 +3186,7 @@ export default function App() {
                   mapRating={mapRating}
                   mapSearchQuery={mapSearchQuery}
                   focusedMapTrId={focusedMapTrId}
+                  matchedMapPair={matchedMapPair}
                   onSelectTransformer={setSelectedTransformer}
                 />
               </div>
@@ -2868,7 +3325,9 @@ export default function App() {
                             <span className="text-[11px] text-slate-500 block">
                               {isSourceInMatch
                                 ? 'PEA หม้อแปลงที่จับคู่ด้วย (ปลายทาง โหลดเกิน >80%)'
-                                : 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง Rightsizing)'}
+                                : matchSourceCondition === 'rightsizing'
+                                  ? 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง Rightsizing)'
+                                  : 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทางโหลดปีปัจจุบัน < 30%)'}
                             </span>
                             <button
                               onClick={() => {
@@ -3340,7 +3799,7 @@ export default function App() {
                     <span className="text-emerald-600">ลดเป็น {evalRes.recommendedKva} kVA</span>
                   </div>
                   <p className="text-slate-600">{tr.feaOffice}</p>
-                  <p className="text-[11px] text-slate-500">โหลด 3 ปีย้อนหลัง: {tr.year1LoadPct}%, {tr.year2LoadPct}%, {tr.year3LoadPct}%</p>
+                  <p className="text-[11px] text-slate-500">โหลด 3 ปีย้อนหลัง: {tr.year1LoadPct != null ? `${format2Decimals(tr.year1LoadPct)}%` : '-'}, {tr.year2LoadPct != null ? `${format2Decimals(tr.year2LoadPct)}%` : '-'}, {format2Decimals(tr.year3LoadPct)}%</p>
                 </div>
               ))}
             </div>

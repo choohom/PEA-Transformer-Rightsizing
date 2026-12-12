@@ -27,8 +27,8 @@ export function exportTransformersToExcel(transformers: TransformerRecord[], fil
       `"${tr.location || tr.feaOffice}"`,
       `"${tr.feeder}"`,
       tr.ratedKva,
-      tr.year1LoadPct.toFixed(2),
-      tr.year2LoadPct.toFixed(2),
+      tr.year1LoadPct != null ? tr.year1LoadPct.toFixed(2) : '-',
+      tr.year2LoadPct != null ? tr.year2LoadPct.toFixed(2) : '-',
       tr.year3LoadPct.toFixed(2),
       `"${evalRes.isEligible ? 'ผ่านเกณฑ์ชี้เป้า' : 'ไม่เข้าเกณฑ์'}"`,
       evalRes.recommendedKva || '-',
@@ -49,13 +49,21 @@ export function exportTransformersToExcel(transformers: TransformerRecord[], fil
   document.body.removeChild(link);
 }
 
-export function exportTRMatchingToExcel(matches: any[], filename = 'TR_Matching_Report.csv') {
+export function exportTRMatchingToExcel(
+  matches: any[],
+  sourceMode: 'rightsizing' | 'currentUnder30' = 'rightsizing',
+  filename = 'TR_Matching_Report.csv'
+) {
+  const sourceHeaderLabel =
+    sourceMode === 'rightsizing'
+      ? 'PEA หม้อแปลง ต้นทาง (Rightsizing)'
+      : 'PEA หม้อแปลง ต้นทาง (โหลดปีปัจจุบัน < 30%)';
   const headers = [
     'ลำดับ',
     'ลำดับการจับคู่',
     'กฟฟ.13 จุดรวมงาน (คอลัมน์ AJ)',
     'สังกัด กฟฟ. ต้นทาง',
-    'PEA หม้อแปลง ต้นทาง (Rightsizing)',
+    sourceHeaderLabel,
     'พิกัดเดิมต้นทาง (kVA)',
     'โหลดปัจจุบันต้นทาง (%)',
     'สังกัด กฟฟ. ปลายทาง',

@@ -1,0 +1,162 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated PEA employee profile storing identity, office assignment, and contact email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "employeeId": {
+          "type": "string",
+          "description": "PEA employee ID code.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Employee full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "feaOffice": {
+          "type": "string",
+          "description": "Assigned PEA office among the 34 offices.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Employee email address used for authentication and password reset.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["employee"],
+          "description": "Standard user role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "employeeId",
+        "fullName",
+        "feaOffice",
+        "email",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EmployeeKeyVault": {
+      "title": "EmployeeKeyVault",
+      "description": "Password-derived AES-GCM encrypted email vault keyed by employeeId to enable employeeId login without exposing plaintext email PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "employeeId": {
+          "type": "string",
+          "description": "PEA employee ID matching document ID.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "encryptedEmail": {
+          "type": "string",
+          "description": "Base64 AES-GCM ciphertext of the employee email.",
+          "minLength": 8,
+          "maxLength": 512
+        },
+        "iv": {
+          "type": "string",
+          "description": "Base64 initialization vector for AES-GCM.",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "salt": {
+          "type": "string",
+          "description": "Base64 PBKDF2 salt.",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "employeeId",
+        "encryptedEmail",
+        "iv",
+        "salt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed admin access document keyed by UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Admin UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profiles keyed by Firebase Auth UID."
+    },
+    "/employeeKeyVault/{employeeId}": {
+      "schema": {
+        "$ref": "#/entities/EmployeeKeyVault"
+      },
+      "description": "Encrypted email lookup keyed by employeeId (get-only, list forbidden, zero plaintext PII)."
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminMarker"
+      },
+      "description": "Read-only admin role marker documents keyed by UID."
+    }
+  }
+}

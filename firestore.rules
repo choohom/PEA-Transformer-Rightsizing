@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmployeeId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 32 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'employeeId',
+          'fullName',
+          'feaOffice',
+          'email',
+          'role',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'employeeId',
+          'fullName',
+          'feaOffice',
+          'email',
+          'role',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidEmployeeId(data.employeeId)
+        && data.fullName is string
+        && data.fullName.size() >= 1
+        && data.fullName.size() <= 120
+        && data.feaOffice is string
+        && data.feaOffice.size() >= 1
+        && data.feaOffice.size() <= 80
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.role == 'employee'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmployeeKeyVault(data, employeeId) {
+      return data.keys().hasAll([
+          'uid',
+          'employeeId',
+          'encryptedEmail',
+          'iv',
+          'salt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'employeeId',
+          'encryptedEmail',
+          'iv',
+          'salt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isValidEmployeeId(data.employeeId)
+        && data.employeeId == employeeId
+        && data.encryptedEmail is string
+        && data.encryptedEmail.size() >= 8
+        && data.encryptedEmail.size() <= 512
+        && data.iv is string
+        && data.iv.size() >= 8
+        && data.iv.size() <= 64
+        && data.salt is string
+        && data.salt.size() >= 8
+        && data.salt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().employeeId == existing().employeeId
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'feaOffice', 'email', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /employeeKeyVault/{employeeId} {
+      // Get-only for password-encrypted vault by exact employeeId; list forbidden to prevent enumeration; zero plaintext PII
+      allow get: if isValidEmployeeId(employeeId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidEmployeeId(employeeId)
+        && isValidEmployeeKeyVault(incoming(), employeeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidEmployeeId(employeeId)
+        && isValidEmployeeKeyVault(incoming(), employeeId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().employeeId == existing().employeeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encryptedEmail', 'iv', 'salt', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidEmployeeId(employeeId) && existing().uid == request.auth.uid;
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+  }
+}
