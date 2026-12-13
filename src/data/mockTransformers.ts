@@ -15,7 +15,28 @@ export interface TransformerRecord {
   latitude?: number; // จากชีท คอลัมน์ AH
   longitude?: number; // จากชีท คอลัมน์ AI
   installationDate: string;
-  status: 'Normal' | 'Target Rightsizing' | 'Action Planned' | 'Completed';
+  status: 'Normal' | 'Target Rightsizing' | 'Action Planned' | 'In Progress' | 'Completed';
+}
+
+export type PlanWorkStatus = 'Action Planned' | 'In Progress' | 'Completed';
+
+export const PLAN_WORK_STATUS_OPTIONS: ReadonlyArray<{ value: PlanWorkStatus; label: string }> = [
+  { value: 'Action Planned', label: 'อนุมัติแผนแล้ว' },
+  { value: 'In Progress', label: 'อยู่ระหว่างปรับปรุง' },
+  { value: 'Completed', label: 'ปรับปรุงแล้วเสร็จ' }
+];
+
+export function getPlanWorkStatusLabel(status: string | undefined): string {
+  switch (status) {
+    case 'Action Planned':
+      return 'อนุมัติแผนแล้ว';
+    case 'In Progress':
+      return 'อยู่ระหว่างปรับปรุง';
+    case 'Completed':
+      return 'ปรับปรุงแล้วเสร็จ';
+    default:
+      return 'รอพิจารณา';
+  }
 }
 
 export function parsePhaseCurrent(raw: unknown): number | null {
@@ -71,6 +92,11 @@ export const PEA_OFFICES = [
   "กฟส.นาทวี",
   "กฟส.สะบ้าย้อย",
   "กฟส.เทพา"
+];
+
+export const USER_AFFILIATION_OFFICES = [
+  "กฟต.3",
+  ...PEA_OFFICES
 ];
 
 export const OFFICE_TO_HUB_13: Record<string, string> = {

@@ -1,4 +1,4 @@
-import { TransformerRecord, evaluateTransformerRightsizing } from '../data/mockTransformers';
+import { TransformerRecord, evaluateTransformerRightsizing, getPlanWorkStatusLabel } from '../data/mockTransformers';
 
 export function exportTransformersToExcel(transformers: TransformerRecord[], filename = 'PEA_Transformer_Rightsizing_Report.csv') {
   const headers = [
@@ -33,7 +33,7 @@ export function exportTransformersToExcel(transformers: TransformerRecord[], fil
       `"${evalRes.isEligible ? 'ผ่านเกณฑ์ชี้เป้า' : 'ไม่เข้าเกณฑ์'}"`,
       evalRes.recommendedKva || '-',
       evalRes.newLoadPct !== null ? evalRes.newLoadPct.toFixed(2) : '-',
-      `"${tr.status}"`,
+      `"${getPlanWorkStatusLabel(tr.status)}"`,
       `"${evalRes.reason.replace(/"/g, '""')}"`
     ];
   });
@@ -52,7 +52,8 @@ export function exportTransformersToExcel(transformers: TransformerRecord[], fil
 export function exportTRMatchingToExcel(
   matches: any[],
   sourceMode: 'rightsizing' | 'currentUnder30' = 'rightsizing',
-  filename = 'TR_Matching_Report.csv'
+  filename = 'TR_Matching_Report.csv',
+  matchingStatuses?: Record<string, string>
 ) {
   const sourceHeaderLabel =
     sourceMode === 'rightsizing'
@@ -72,8 +73,11 @@ export function exportTRMatchingToExcel(
     'โหลดปัจจุบันปลายทาง (%)',
     'กระแสปลายทาง Ia / Ib / Ic (A)',
     '% โหลดใหม่หลังจับคู่',
-    'ระยะห่าง (km)'
+    'ระยะห่าง (km)',
+    'สถานะแผนงาน'
   ];
+
+  const sanitizeIdPart = (val: string) => val.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'unknown';
 
   const rows = matches.map((m, idx) => {
     const hubName = m.hubOffice || m.sourceTr.hubOffice || m.office;
@@ -84,6 +88,8 @@ export function exportTRMatchingToExcel(
       m.targetTr.ia != null && m.targetTr.ib != null && m.targetTr.ic != null
         ? `${Number(m.targetTr.ia).toFixed(2)} / ${Number(m.targetTr.ib).toFixed(2)} / ${Number(m.targetTr.ic).toFixed(2)}`
         : '-';
+    const pairPlanId = `tm_${sanitizeIdPart(m.sourceTr.trCode)}__${sanitizeIdPart(m.targetTr.trCode)}`.slice(0, 120);
+    const planLabel = getPlanWorkStatusLabel(matchingStatuses?.[pairPlanId]);
     return [
       idx + 1,
       `"${tierLabel}"`,
@@ -98,7 +104,8 @@ export function exportTRMatchingToExcel(
       m.targetTr.year3LoadPct.toFixed(2),
       `"${targetPhaseCurrents}"`,
       m.targetNewLoadPct.toFixed(2),
-      m.distanceKm !== null ? m.distanceKm : '-'
+      m.distanceKm !== null ? m.distanceKm : '-',
+      `"${planLabel}"`
     ];
   });
 

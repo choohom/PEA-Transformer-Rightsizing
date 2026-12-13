@@ -30,8 +30,28 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isDesignatedAdminId(empId) {
+      return empId in ['499965', '500412', '505759'];
+    }
+
+    function isDesignatedAdminIdentity(empId, fullName) {
+      return (empId == '499965' && fullName == 'กิตติ ชูหอม')
+        || (empId == '500412' && fullName == 'อนุพงศ์ ตรังคนิเวศ')
+        || (empId == '505759' && fullName == 'ซุลกอรนัย ฮูลู');
+    }
+
     function isAdmin() {
-      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || (request.auth.token.email == 'choohom@gmail.com' && request.auth.token.email_verified == true)
+        || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && isDesignatedAdminIdentity(
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.employeeId,
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.fullName
+          )
+        )
+      );
     }
 
     function isValidUserProfile(data, userId) {
@@ -58,7 +78,6 @@ service cloud.firestore {
         && data.uid is string
         && isValidId(data.uid)
         && data.uid == userId
-        && data.uid == request.auth.uid
         && isValidEmployeeId(data.employeeId)
         && data.fullName is string
         && data.fullName.size() >= 1
@@ -69,7 +88,7 @@ service cloud.firestore {
         && data.email is string
         && data.email.size() >= 3
         && data.email.size() <= 160
-        && data.role == 'employee'
+        && data.role in ['employee', 'admin']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -111,23 +130,134 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSystemConfig(data, settingId) {
+      return data.keys().hasAll([
+          'settingId',
+          'baseSheetTab',
+          'prior1SheetTab',
+          'prior2SheetTab',
+          'announcement',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId',
+          'baseSheetTab',
+          'prior1SheetTab',
+          'prior2SheetTab',
+          'announcement',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.settingId is string
+        && data.settingId == settingId
+        && data.settingId == 'settings'
+        && data.baseSheetTab is string
+        && data.baseSheetTab.size() >= 1
+        && data.baseSheetTab.size() <= 120
+        && data.prior1SheetTab is string
+        && data.prior1SheetTab.size() <= 120
+        && data.prior2SheetTab is string
+        && data.prior2SheetTab.size() <= 120
+        && data.announcement is string
+        && data.announcement.size() <= 400
+        && data.updatedByUid is string
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByName is string
+        && data.updatedByName.size() >= 1
+        && data.updatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlanStatusRecord(data, planId) {
+      return data.keys().hasAll([
+          'planId',
+          'planType',
+          'trCode',
+          'targetTrCode',
+          'status',
+          'approvedByUid',
+          'approvedByName',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'planId',
+          'planType',
+          'trCode',
+          'targetTrCode',
+          'status',
+          'approvedByUid',
+          'approvedByName',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.planId is string
+        && isValidId(data.planId)
+        && data.planId == planId
+        && data.planType is string
+        && data.planType in ['rightsizing', 'matching']
+        && data.trCode is string
+        && data.trCode.size() >= 1
+        && data.trCode.size() <= 64
+        && data.targetTrCode is string
+        && data.targetTrCode.size() <= 64
+        && data.status is string
+        && data.status in ['Action Planned', 'In Progress', 'Completed']
+        && data.approvedByUid is string
+        && isValidId(data.approvedByUid)
+        && data.approvedByName is string
+        && data.approvedByName.size() >= 1
+        && data.approvedByName.size() <= 120
+        && data.updatedByUid is string
+        && isValidId(data.updatedByUid)
+        && data.updatedByUid == request.auth.uid
+        && data.updatedByName is string
+        && data.updatedByName.size() >= 1
+        && data.updatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
+        && (
+          (isDesignatedAdminId(incoming().employeeId)
+            && isDesignatedAdminIdentity(incoming().employeeId, incoming().fullName)
+            && incoming().role == 'admin')
+          || (!isDesignatedAdminId(incoming().employeeId) && incoming().role == 'employee')
+        )
+        && getAfter(/databases/$(database)/documents/employeeKeyVault/$(incoming().employeeId)).data.uid == userId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
-        && isOwner(userId)
+        && isSignedIn()
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().employeeId == existing().employeeId
-        && incoming().role == existing().role
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'feaOffice', 'email', 'updatedAt']);
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['feaOffice', 'email', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'feaOffice', 'role', 'updatedAt']))
+        );
       allow delete: if false;
     }
 
@@ -155,6 +285,63 @@ service cloud.firestore {
     match /admins/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list, create, update, delete: if false;
+    }
+
+    match /systemConfig/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'settings' && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && settingId == 'settings'
+        && isAdmin()
+        && isValidSystemConfig(incoming(), settingId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId)
+        && settingId == 'settings'
+        && isAdmin()
+        && isValidSystemConfig(incoming(), settingId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'baseSheetTab',
+          'prior1SheetTab',
+          'prior2SheetTab',
+          'announcement',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /planStatuses/{planId} {
+      allow get: if isValidId(planId) && isSignedIn();
+      allow list: if isSignedIn() && existing().planType in ['rightsizing', 'matching'];
+      allow create: if isValidId(planId)
+        && isAdmin()
+        && isValidPlanStatusRecord(incoming(), planId)
+        && incoming().status == 'Action Planned'
+        && incoming().approvedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(planId)
+        && isSignedIn()
+        && isValidPlanStatusRecord(incoming(), planId)
+        && incoming().planId == existing().planId
+        && incoming().planType == existing().planType
+        && incoming().trCode == existing().trCode
+        && incoming().targetTrCode == existing().targetTrCode
+        && incoming().approvedByUid == existing().approvedByUid
+        && incoming().approvedByName == existing().approvedByName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'updatedByUid',
+          'updatedByName',
+          'updatedAt'
+        ]);
+      allow delete: if false;
     }
   }
 }

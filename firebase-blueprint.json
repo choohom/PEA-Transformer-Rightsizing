@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Private authenticated PEA employee profile storing identity, office assignment, and contact email.",
+      "description": "Private authenticated PEA employee or designated admin profile storing identity, office assignment, role, and contact email.",
       "type": "object",
       "properties": {
         "uid": {
@@ -40,8 +40,8 @@
         },
         "role": {
           "type": "string",
-          "enum": ["employee"],
-          "description": "Standard user role."
+          "enum": ["employee", "admin"],
+          "description": "Account access role (admin reserved for designated admin IDs)."
         },
         "createdAt": {
           "type": "string",
@@ -137,6 +137,163 @@
         }
       },
       "required": ["uid"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Admin-managed application configuration for default Google Sheet tabs and system-wide announcement banner.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "description": "Configuration document key ('settings').",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "baseSheetTab": {
+          "type": "string",
+          "description": "Default current-year Google Sheet tab name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "prior1SheetTab": {
+          "type": "string",
+          "description": "Default 1-year-prior Google Sheet tab name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "prior2SheetTab": {
+          "type": "string",
+          "description": "Default 2-year-prior Google Sheet tab name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "announcement": {
+          "type": "string",
+          "description": "Optional system-wide announcement banner set by Admin.",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Admin Firebase Auth UID who last updated settings.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "description": "Display name or employee ID of the Admin who last updated settings.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "settingId",
+        "baseSheetTab",
+        "prior1SheetTab",
+        "prior2SheetTab",
+        "announcement",
+        "updatedByUid",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlanStatusRecord": {
+      "title": "PlanStatusRecord",
+      "description": "Admin-approved plan status and progress tracking record for Rightsizing targets and TR Matching pairs.",
+      "type": "object",
+      "properties": {
+        "planId": {
+          "type": "string",
+          "description": "Sanitized unique plan identifier matching document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planType": {
+          "type": "string",
+          "enum": ["rightsizing", "matching"],
+          "description": "Whether this plan tracks a single Rightsizing transformer or a TR Matching pair."
+        },
+        "trCode": {
+          "type": "string",
+          "description": "Source PEA transformer code.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "targetTrCode": {
+          "type": "string",
+          "description": "Target overloaded PEA transformer code (empty for rightsizing plans).",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Action Planned", "In Progress", "Completed"],
+          "description": "Current plan execution status."
+        },
+        "approvedByUid": {
+          "type": "string",
+          "description": "Admin UID who approved the plan.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "approvedByName": {
+          "type": "string",
+          "description": "Admin display name or employee ID who approved the plan.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "User UID who last updated plan progress.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "description": "User display name or employee ID who last updated plan progress.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "planId",
+        "planType",
+        "trCode",
+        "targetTrCode",
+        "status",
+        "approvedByUid",
+        "approvedByName",
+        "updatedByUid",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -157,6 +314,18 @@
         "$ref": "#/entities/AdminMarker"
       },
       "description": "Read-only admin role marker documents keyed by UID."
+    },
+    "/systemConfig/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/SystemConfig"
+      },
+      "description": "System-wide configuration readable by signed-in users and writable only by designated Admins."
+    },
+    "/planStatuses/{planId}": {
+      "schema": {
+        "$ref": "#/entities/PlanStatusRecord"
+      },
+      "description": "Plan approval and execution progress statuses for Rightsizing and TR Matching."
     }
   }
 }

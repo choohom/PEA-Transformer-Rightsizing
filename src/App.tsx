@@ -26,19 +26,40 @@ import {
   Database,
   CheckCircle,
   Calculator,
-  Shuffle
+  Shuffle,
+  Users,
+  Mail,
+  AlertCircle,
+  Settings,
+  Save,
+  Pencil
 } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
-import { TransformerRecord, PEA_OFFICES, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation, parsePhaseCurrent, hasAllThreePhaseCurrents } from './data/mockTransformers';
+import { TransformerRecord, PEA_OFFICES, USER_AFFILIATION_OFFICES, PlanWorkStatus, PLAN_WORK_STATUS_OPTIONS, getPlanWorkStatusLabel, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation, parsePhaseCurrent, hasAllThreePhaseCurrents } from './data/mockTransformers';
 import { exportTransformersToExcel, exportTRMatchingToExcel } from './utils/exportExcel';
 import { parseCsvRows } from './utils/csvParser';
 import { 
   subscribeAuthState,
   fetchUserProfile,
+  checkIsAdminUser,
+  adminGoogleSignIn,
+  fetchAllEmployeeProfiles,
+  adminUpdateEmployeeProfile,
+  sendEmployeePasswordReset,
+  fetchSystemConfig,
+  saveSystemConfig,
+  buildRightsizingPlanId,
+  buildMatchingPlanId,
+  fetchAllPlanStatuses,
+  approvePlanInFirestore,
+  updatePlanStatusInFirestore,
+  PlanStatusRecord,
+  DESIGNATED_ADMINS,
+  isDesignatedAdminIdentity,
   EmployeeProfile,
   googleSignIn, 
   logout, 
@@ -426,6 +447,27 @@ export default function App() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [employeeProfile, setEmployeeProfile] = useState<EmployeeProfile | null>(null);
+  const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const [authGateError, setAuthGateError] = useState<string>('');
+  const [showAdminModal, setShowAdminModal] = useState<boolean>(false);
+  const [adminModalTab, setAdminModalTab] = useState<'admins' | 'users' | 'settings'>('admins');
+  const [adminUsersList, setAdminUsersList] = useState<EmployeeProfile[]>([]);
+  const [loadingAdminUsers, setLoadingAdminUsers] = useState<boolean>(false);
+  const [adminActionStatus, setAdminActionStatus] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [adminUserSearch, setAdminUserSearch] = useState<string>('');
+  const [editingEmpUid, setEditingEmpUid] = useState<string | null>(null);
+  const [editingEmpName, setEditingEmpName] = useState<string>('');
+  const [editingEmpOffice, setEditingEmpOffice] = useState<string>(USER_AFFILIATION_OFFICES[0]);
+  const [savingEmpEdit, setSavingEmpEdit] = useState<boolean>(false);
+  const [systemAnnouncement, setSystemAnnouncement] = useState<string>('');
+  const [configBaseTab, setConfigBaseTab] = useState<string>('ข้อมูลปีปัจจุบัน');
+  const [configPrior1Tab, setConfigPrior1Tab] = useState<string>('ข้อมูล 1 ปีก่อน');
+  const [configPrior2Tab, setConfigPrior2Tab] = useState<string>('ข้อมูล 2 ปีก่อน');
+  const [configAnnouncement, setConfigAnnouncement] = useState<string>('');
+  const [savingConfig, setSavingConfig] = useState<boolean>(false);
+  const [planStatusesMap, setPlanStatusesMap] = useState<Record<string, PlanStatusRecord>>({});
+  const [planToast, setPlanToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const planToastTimerRef = useRef<number | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [spreadsheetMeta, setSpreadsheetMeta] = useState<SpreadsheetInfo | null>(null);
@@ -455,17 +497,42 @@ export default function App() {
       setAccessToken(token);
 
       if (user) {
+        let syncBase: string | undefined;
+        let syncPrior1: string | undefined;
+        let syncPrior2: string | undefined;
         try {
           const profile = await fetchUserProfile(user.uid);
-          if (profile) {
-            setEmployeeProfile(profile);
+          setEmployeeProfile(profile);
+          const adminStatus = await checkIsAdminUser(user, profile);
+          setIsAdmin(adminStatus);
+
+          const [sysConfig, loadedPlanStatuses] = await Promise.all([
+            fetchSystemConfig(),
+            fetchAllPlanStatuses()
+          ]);
+          setPlanStatusesMap(loadedPlanStatuses);
+          if (sysConfig) {
+            setSelectedBaseTab(sysConfig.baseSheetTab);
+            setSelectedPrior1Tab(sysConfig.prior1SheetTab);
+            setSelectedPrior2Tab(sysConfig.prior2SheetTab);
+            setConfigBaseTab(sysConfig.baseSheetTab);
+            setConfigPrior1Tab(sysConfig.prior1SheetTab);
+            setConfigPrior2Tab(sysConfig.prior2SheetTab);
+            setSystemAnnouncement(sysConfig.announcement);
+            setConfigAnnouncement(sysConfig.announcement);
+            syncBase = sysConfig.baseSheetTab;
+            syncPrior1 = sysConfig.prior1SheetTab;
+            syncPrior2 = sysConfig.prior2SheetTab;
           }
         } catch (err) {
-          console.error('Failed to load user profile:', err);
+          console.error('Failed to load user profile, system config, or plan statuses:', err);
         }
-        handleSyncGoogleSheet(token || undefined);
+        handleSyncGoogleSheet(token || undefined, syncBase, syncPrior1, syncPrior2);
       } else {
         setEmployeeProfile(null);
+        setIsAdmin(false);
+        setSystemAnnouncement('');
+        setPlanStatusesMap({});
       }
     });
 
@@ -1031,16 +1098,6 @@ export default function App() {
     return list;
   }, [peaOffices, transformers]);
 
-  // Unique กฟฟ.13 จุดรวมงาน list (from Column AJ)
-  const hubOffices13 = useMemo(() => {
-    const set = new Set<string>();
-    transformers.forEach(t => {
-      const h = t.hubOffice?.trim() || getHub13ForOffice(t.feaOffice);
-      if (h) set.add(h);
-    });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
-  }, [transformers]);
-
   // States for TR Matching Search & Filter
   const [matchSearchQuery, setMatchSearchQuery] = useState<string>('');
   const [matchHub, setMatchHub] = useState<string>('all');
@@ -1049,32 +1106,68 @@ export default function App() {
   const [matchPage, setMatchPage] = useState<number>(1);
   const MATCH_ITEMS_PER_PAGE = 20;
 
-  // Offices available under selected hub (if matchHub !== 'all')
-  const matchOfficeOptions = useMemo(() => {
-    if (matchHub === 'all') return peaOffices;
-    const officesInHub = new Set<string>();
-    transformers.forEach(t => {
-      const h = t.hubOffice?.trim() || getHub13ForOffice(t.feaOffice);
-      if (h === matchHub && t.feaOffice) {
-        officesInHub.add(t.feaOffice);
-      }
-    });
-    return peaOffices.filter(off => officesInHub.has(off) || getHub13ForOffice(off) === matchHub);
-  }, [peaOffices, transformers, matchHub]);
+  // Matches filtered by Condition 1 (Source Condition) & Condition 2 (Tier Priority)
+  const trMatchesByConditionAndTier = useMemo(() => {
+    if (matchTierFilter === 'all') return trMatches;
+    return trMatches.filter(m => m.matchTier === matchTierFilter);
+  }, [trMatches, matchTierFilter]);
 
+  // กฟฟ.13 จุดรวมงาน options available under selected Condition 1 & 2
+  const matchHubOptions = useMemo(() => {
+    const hubSet = new Set<string>();
+    trMatchesByConditionAndTier.forEach(({ hubOffice }) => {
+      const h = hubOffice?.trim();
+      if (h) hubSet.add(h);
+    });
+    return Array.from(hubSet).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trMatchesByConditionAndTier]);
+
+  // สังกัด กฟฟ. (34 กฟฟ.) options available under selected Condition 1 & 2 (and Hub if selected)
+  const matchOfficeOptions = useMemo(() => {
+    const officeSet = new Set<string>();
+    trMatchesByConditionAndTier.forEach(({ hubOffice, sourceTr, targetTr }) => {
+      if (matchHub !== 'all' && hubOffice !== matchHub) return;
+      if (sourceTr.feaOffice) officeSet.add(sourceTr.feaOffice);
+      if (targetTr.feaOffice) officeSet.add(targetTr.feaOffice);
+    });
+    const knownInOrder = peaOffices.filter(off => officeSet.has(off));
+    const extraOffices = Array.from(officeSet)
+      .filter(off => !peaOffices.includes(off))
+      .sort((a, b) => a.localeCompare(b, 'th'));
+    return [...knownInOrder, ...extraOffices];
+  }, [trMatchesByConditionAndTier, matchHub, peaOffices]);
+
+  // พิกัดหม้อแปลงต้นทาง options available under selected Condition 1 & 2 (and Hub / Office if selected)
   const matchSourceRatingOptions = useMemo(() => {
-    const baseRatings =
-      matchSourceCondition === 'rightsizing'
-        ? [100, 160, 250]
-        : [100, 160, 250, 315, 400, 500];
-    const ratingSet = new Set<number>(baseRatings);
-    trMatches.forEach(({ sourceTr }) => {
+    const ratingSet = new Set<number>();
+    trMatchesByConditionAndTier.forEach(({ hubOffice, sourceTr, targetTr }) => {
+      if (matchHub !== 'all' && hubOffice !== matchHub) return;
+      if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return;
       if (sourceTr.ratedKva > 0) {
         ratingSet.add(sourceTr.ratedKva);
       }
     });
     return Array.from(ratingSet).sort((a, b) => a - b);
-  }, [matchSourceCondition, trMatches]);
+  }, [trMatchesByConditionAndTier, matchHub, matchOffice]);
+
+  // Reset stale dropdown selections when Condition 1, Condition 2, or parent filter changes
+  useEffect(() => {
+    if (matchHub !== 'all' && !matchHubOptions.includes(matchHub)) {
+      setMatchHub('all');
+    }
+  }, [matchHub, matchHubOptions]);
+
+  useEffect(() => {
+    if (matchOffice !== 'all' && !matchOfficeOptions.includes(matchOffice)) {
+      setMatchOffice('all');
+    }
+  }, [matchOffice, matchOfficeOptions]);
+
+  useEffect(() => {
+    if (matchRating !== 'all' && !matchSourceRatingOptions.some(kva => String(kva) === matchRating)) {
+      setMatchRating('all');
+    }
+  }, [matchRating, matchSourceRatingOptions]);
 
   const filteredMatches = useMemo(() => {
     return trMatches.filter(({ office, hubOffice, matchTier, sourceTr, targetTr }) => {
@@ -1445,6 +1538,7 @@ export default function App() {
   // Google Sheets OAuth Sign-In handler
   const handleGoogleLogin = async () => {
     setIsLoggingIn(true);
+    setAuthGateError('');
     try {
       const res = await googleSignIn();
       if (res) {
@@ -1453,11 +1547,161 @@ export default function App() {
         await handleSyncGoogleSheet(res.accessToken);
       }
     } catch (err: any) {
-      console.error('Google Sign-In failed', err);
-      setSyncStatus(`การเข้าสู่ระบบ Google ขัดข้อง: ${err?.message || err}`);
+      const message = err?.message || 'เข้าสู่ระบบ Google ไม่สำเร็จ';
+      if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+        console.warn('Google Sign-In warning:', message);
+      }
+      setSyncStatus(`การเข้าสู่ระบบ Google ขัดข้อง: ${message}`);
       throw err;
     } finally {
       setIsLoggingIn(false);
+    }
+  };
+
+  // Admin Google Sign-In handler
+  const handleAdminGoogleLogin = async () => {
+    setIsLoggingIn(true);
+    setAuthGateError('');
+    try {
+      const res = await adminGoogleSignIn();
+      setCurrentUser(res.user);
+      if (res.profile) setEmployeeProfile(res.profile);
+      setAccessToken(res.accessToken);
+      setIsAdmin(true);
+      await handleSyncGoogleSheet(res.accessToken || undefined);
+    } catch (err: any) {
+      const message = err?.message || 'เข้าสู่ระบบ Admin ด้วย Google ไม่สำเร็จ';
+      if (err?.code !== 'auth/popup-closed-by-user' && err?.code !== 'auth/cancelled-popup-request') {
+        console.warn('Admin Google Sign-In warning:', message);
+      }
+      setAuthGateError(message);
+      setIsAdmin(false);
+      throw err;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  // Open Admin Console modal & load registered users + system config
+  const handleOpenAdminModal = async (initialTab: 'admins' | 'users' | 'settings' = 'admins') => {
+    if (!isAdmin) return;
+    setAdminModalTab(initialTab);
+    setShowAdminModal(true);
+    setAdminActionStatus(null);
+    setEditingEmpUid(null);
+    setLoadingAdminUsers(true);
+    try {
+      const [users, sysConfig] = await Promise.all([
+        fetchAllEmployeeProfiles(),
+        fetchSystemConfig()
+      ]);
+      setAdminUsersList(users);
+      if (sysConfig) {
+        setConfigBaseTab(sysConfig.baseSheetTab);
+        setConfigPrior1Tab(sysConfig.prior1SheetTab);
+        setConfigPrior2Tab(sysConfig.prior2SheetTab);
+        setConfigAnnouncement(sysConfig.announcement);
+      } else {
+        setConfigBaseTab(selectedBaseTab);
+        setConfigPrior1Tab(selectedPrior1Tab);
+        setConfigPrior2Tab(selectedPrior2Tab);
+        setConfigAnnouncement(systemAnnouncement);
+      }
+    } catch (err: any) {
+      setAdminActionStatus({
+        type: 'error',
+        text: err?.message || 'ไม่สามารถโหลดข้อมูลระบบสำหรับ Admin ได้'
+      });
+    } finally {
+      setLoadingAdminUsers(false);
+    }
+  };
+
+  // Admin trigger password reset email for an employee
+  const handleAdminSendReset = async (email: string) => {
+    setAdminActionStatus(null);
+    try {
+      await sendEmployeePasswordReset(email);
+      setAdminActionStatus({
+        type: 'success',
+        text: `ส่งลิงก์รีเซ็ตรหัสผ่านไปยัง ${email} เรียบร้อยแล้ว`
+      });
+    } catch (err: any) {
+      setAdminActionStatus({
+        type: 'error',
+        text: err?.message || `ไม่สามารถส่งอีเมลรีเซ็ตรหัสผ่านไปยัง ${email} ได้`
+      });
+    }
+  };
+
+  // Admin update employee profile (name, office)
+  const handleSaveEmployeeEdit = async (emp: EmployeeProfile) => {
+    setAdminActionStatus(null);
+    setSavingEmpEdit(true);
+    try {
+      const nextRole: 'employee' | 'admin' =
+        isDesignatedAdminIdentity(emp.employeeId, editingEmpName) || emp.role === 'admin'
+          ? 'admin'
+          : 'employee';
+      await adminUpdateEmployeeProfile(emp.uid, {
+        fullName: editingEmpName,
+        feaOffice: editingEmpOffice,
+        role: nextRole
+      });
+      setAdminUsersList((prev) =>
+        prev.map((item) =>
+          item.uid === emp.uid
+            ? { ...item, fullName: editingEmpName.trim(), feaOffice: editingEmpOffice, role: nextRole }
+            : item
+        )
+      );
+      setEditingEmpUid(null);
+      setAdminActionStatus({
+        type: 'success',
+        text: `อัปเดตข้อมูลพนักงาน ${emp.employeeId} เรียบร้อยแล้ว`
+      });
+    } catch (err: any) {
+      setAdminActionStatus({
+        type: 'error',
+        text: err?.message || 'ไม่สามารถอัปเดตข้อมูลพนักงานได้'
+      });
+    } finally {
+      setSavingEmpEdit(false);
+    }
+  };
+
+  // Admin save system config (default Google Sheet tabs + announcement)
+  const handleSaveSystemConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    setAdminActionStatus(null);
+    setSavingConfig(true);
+    try {
+      const saved = await saveSystemConfig({
+        baseSheetTab: configBaseTab,
+        prior1SheetTab: configPrior1Tab,
+        prior2SheetTab: configPrior2Tab,
+        announcement: configAnnouncement,
+        updatedByUid: currentUser.uid,
+        updatedByName: employeeProfile
+          ? `${employeeProfile.employeeId} ${employeeProfile.fullName}`
+          : (currentUser.email || 'Admin')
+      });
+      setSelectedBaseTab(saved.baseSheetTab);
+      setSelectedPrior1Tab(saved.prior1SheetTab);
+      setSelectedPrior2Tab(saved.prior2SheetTab);
+      setSystemAnnouncement(saved.announcement);
+      setAdminActionStatus({
+        type: 'success',
+        text: 'บันทึกการตั้งค่าระบบและประกาศแจ้งเตือนเรียบร้อยแล้ว'
+      });
+    } catch (err: any) {
+      setAdminActionStatus({
+        type: 'error',
+        text: err?.message || 'ไม่สามารถบันทึกการตั้งค่าระบบได้'
+      });
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -1466,6 +1710,9 @@ export default function App() {
     await logout();
     setCurrentUser(null);
     setEmployeeProfile(null);
+    setIsAdmin(false);
+    setShowAdminModal(false);
+    setSystemAnnouncement('');
     setAccessToken(null);
     setSpreadsheetMeta(null);
     setSyncStatus('ออกจากระบบเรียบร้อยแล้ว');
@@ -1633,9 +1880,159 @@ export default function App() {
     }
   };
 
-  const handleApprovePlan = (trId: string) => {
-    setTransformers(prev => prev.map(t => t.id === trId ? { ...t, status: 'Action Planned' } : t));
-    alert('บันทึกอนุมัติแผนการปรับลดขนาดหม้อแปลงเรียบร้อยแล้ว');
+  const showPlanNotification = (type: 'success' | 'error', text: string) => {
+    setPlanToast({ type, text });
+    if (planToastTimerRef.current) {
+      window.clearTimeout(planToastTimerRef.current);
+    }
+    planToastTimerRef.current = window.setTimeout(() => {
+      setPlanToast(null);
+    }, 4500);
+  };
+
+  const getActorDisplayName = () => {
+    if (employeeProfile) return `${employeeProfile.employeeId} ${employeeProfile.fullName}`;
+    return currentUser?.displayName || currentUser?.email || 'Admin';
+  };
+
+  const getRightsizingPlanStatus = (tr: TransformerRecord): PlanWorkStatus | undefined => {
+    const planId = buildRightsizingPlanId(tr.trCode);
+    const saved = planStatusesMap[planId];
+    if (saved) return saved.status;
+    if (tr.status === 'Action Planned' || tr.status === 'In Progress' || tr.status === 'Completed') {
+      return tr.status;
+    }
+    return undefined;
+  };
+
+  const getMatchingPlanStatus = (sourceTrCode: string, targetTrCode: string): PlanWorkStatus | undefined => {
+    const planId = buildMatchingPlanId(sourceTrCode, targetTrCode);
+    return planStatusesMap[planId]?.status;
+  };
+
+  const matchingStatusStringsMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    Object.values(planStatusesMap).forEach((rec) => {
+      if (rec.planType === 'matching') {
+        map[rec.planId] = rec.status;
+      }
+    });
+    return map;
+  }, [planStatusesMap]);
+
+  const handleApprovePlan = async (tr: TransformerRecord) => {
+    if (!isAdmin || !currentUser) {
+      showPlanNotification('error', 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่มีสิทธิ์กดอนุมัติแผนงาน');
+      return;
+    }
+    const planId = buildRightsizingPlanId(tr.trCode);
+    const actorName = getActorDisplayName();
+    try {
+      const saved = await approvePlanInFirestore({
+        planId,
+        planType: 'rightsizing',
+        trCode: tr.trCode,
+        actorUid: currentUser.uid,
+        actorName
+      });
+      setPlanStatusesMap((prev) => ({ ...prev, [planId]: saved }));
+      setTransformers((prev) =>
+        prev.map((t) => (t.id === tr.id || t.trCode === tr.trCode ? { ...t, status: saved.status } : t))
+      );
+      showPlanNotification('success', `อนุมัติแผนปรับลดขนาดหม้อแปลง ${tr.trCode} เป็น "${getPlanWorkStatusLabel(saved.status)}" แล้ว`);
+    } catch (err: any) {
+      showPlanNotification('error', err?.message || 'ไม่สามารถบันทึกการอนุมัติแผนงานได้');
+    }
+  };
+
+  const handleChangeRightsizingStatus = async (tr: TransformerRecord, nextStatus: PlanWorkStatus) => {
+    if (!currentUser) return;
+    const planId = buildRightsizingPlanId(tr.trCode);
+    const existingRec = planStatusesMap[planId];
+    if (!existingRec) {
+      showPlanNotification('error', 'กรุณาให้ Admin กดอนุมัติแผนงานก่อนเปลี่ยนสถานะ');
+      return;
+    }
+    const actorName = getActorDisplayName();
+    setPlanStatusesMap((prev) => ({
+      ...prev,
+      [planId]: { ...existingRec, status: nextStatus, updatedByUid: currentUser.uid, updatedByName: actorName }
+    }));
+    setTransformers((prev) =>
+      prev.map((t) => (t.id === tr.id || t.trCode === tr.trCode ? { ...t, status: nextStatus } : t))
+    );
+    try {
+      await updatePlanStatusInFirestore({
+        planId,
+        status: nextStatus,
+        actorUid: currentUser.uid,
+        actorName
+      });
+      showPlanNotification('success', `อัปเดตสถานะหม้อแปลง ${tr.trCode} เป็น "${getPlanWorkStatusLabel(nextStatus)}" เรียบร้อยแล้ว`);
+    } catch (err: any) {
+      setPlanStatusesMap((prev) => ({ ...prev, [planId]: existingRec }));
+      showPlanNotification('error', err?.message || 'ไม่สามารถอัปเดตสถานะแผนงานได้');
+    }
+  };
+
+  const handleApproveMatchingPlan = async (sourceTr: TransformerRecord, targetTr: TransformerRecord) => {
+    if (!isAdmin || !currentUser) {
+      showPlanNotification('error', 'เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่มีสิทธิ์กดอนุมัติแผนงาน');
+      return;
+    }
+    const planId = buildMatchingPlanId(sourceTr.trCode, targetTr.trCode);
+    const actorName = getActorDisplayName();
+    try {
+      const saved = await approvePlanInFirestore({
+        planId,
+        planType: 'matching',
+        trCode: sourceTr.trCode,
+        targetTrCode: targetTr.trCode,
+        actorUid: currentUser.uid,
+        actorName
+      });
+      setPlanStatusesMap((prev) => ({ ...prev, [planId]: saved }));
+      showPlanNotification(
+        'success',
+        `อนุมัติแผนจับคู่ ${sourceTr.trCode} ↔ ${targetTr.trCode} เป็น "${getPlanWorkStatusLabel(saved.status)}" แล้ว`
+      );
+    } catch (err: any) {
+      showPlanNotification('error', err?.message || 'ไม่สามารถบันทึกการอนุมัติแผน TR Matching ได้');
+    }
+  };
+
+  const handleChangeMatchingStatus = async (
+    sourceTr: TransformerRecord,
+    targetTr: TransformerRecord,
+    nextStatus: PlanWorkStatus
+  ) => {
+    if (!currentUser) return;
+    const planId = buildMatchingPlanId(sourceTr.trCode, targetTr.trCode);
+    const existingRec = planStatusesMap[planId];
+    if (!existingRec) {
+      showPlanNotification('error', 'กรุณาให้ Admin กดอนุมัติแผนงานก่อนเปลี่ยนสถานะ');
+      return;
+    }
+    const actorName = getActorDisplayName();
+    setPlanStatusesMap((prev) => ({
+      ...prev,
+      [planId]: { ...existingRec, status: nextStatus, updatedByUid: currentUser.uid, updatedByName: actorName }
+    }));
+    try {
+      await updatePlanStatusInFirestore({
+        planId,
+        status: nextStatus,
+        actorUid: currentUser.uid,
+        actorName
+      });
+      showPlanNotification(
+        'success',
+        `อัปเดตสถานะคู่จับคู่ ${sourceTr.trCode} ↔ ${targetTr.trCode} เป็น "${getPlanWorkStatusLabel(nextStatus)}" เรียบร้อยแล้ว`
+      );
+    } catch (err: any) {
+      setPlanStatusesMap((prev) => ({ ...prev, [planId]: existingRec }));
+      showPlanNotification('error', err?.message || 'ไม่สามารถอัปเดตสถานะคู่จับคู่ได้');
+    }
   };
 
   const handleAddTransformer = (e: React.FormEvent) => {
@@ -1681,10 +2078,24 @@ export default function App() {
     return (
       <AuthGateScreen
         onLoginSuccess={(profile) => {
+          if (profile) {
+            setEmployeeProfile(profile);
+            if (profile.role === 'admin' || isDesignatedAdminIdentity(profile.employeeId, profile.fullName)) {
+              setIsAdmin(true);
+            }
+          }
+          setAuthGateError('');
+        }}
+        onAdminLoginSuccess={(profile) => {
           if (profile) setEmployeeProfile(profile);
+          setIsAdmin(true);
+          setAuthGateError('');
         }}
         onGoogleLogin={handleGoogleLogin}
+        onAdminGoogleLogin={handleAdminGoogleLogin}
         isGoogleLoggingIn={isLoggingIn}
+        externalError={authGateError}
+        onClearExternalError={() => setAuthGateError('')}
       />
     );
   }
@@ -1701,18 +2112,22 @@ export default function App() {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="font-bold text-lg tracking-tight text-white">PEA Transformer Rightsizing</h1>
-                <span className="text-xs bg-emerald-500/20 text-emerald-300 font-medium px-2 py-0.5 rounded border border-emerald-500/30">
-                  34 กฟฟ. Analytics
+                <span className="text-xs bg-emerald-500/20 text-emerald-300 font-medium px-2 py-0.5 rounded border border-emerald-500/30 whitespace-nowrap shrink-0">
+                  OPSA Analytics
                 </span>
               </div>
-              <p className="text-xs text-slate-400">ระบบวิเคราะห์และวางแผนปรับลดขนาดหม้อแปลง (100, 160, 250 kVA)</p>
+              <p className="text-xs text-slate-400">ระบบวิเคราะห์และวางแผนปรับลดขนาดหม้อแปลงจำหน่าย</p>
             </div>
           </div>
 
           <div className="flex items-center space-x-2.5">
-            {/* Authenticated Employee / Google User Badge + Logout */}
+            {/* Authenticated Employee / Admin / Google User Badge + Logout */}
             <div className="flex items-center gap-2 bg-slate-800/90 px-3 py-1.5 rounded-lg border border-slate-700">
-              <div className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-[10px] border border-emerald-500/40 shrink-0">
+              <div className={`w-6 h-6 rounded-full font-bold flex items-center justify-center text-[10px] border shrink-0 ${
+                isAdmin
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+              }`}>
                 {employeeProfile?.fullName
                   ? employeeProfile.fullName[0]
                   : currentUser.displayName
@@ -1726,15 +2141,32 @@ export default function App() {
                   ? `${employeeProfile.employeeId} · ${employeeProfile.fullName}`
                   : (currentUser.displayName || currentUser.email)}
               </div>
+              {isAdmin && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap shrink-0">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>Admin</span>
+                </span>
+              )}
               <button
                 onClick={handleGoogleLogout}
-                className="inline-flex items-center gap-1 text-slate-300 hover:text-rose-400 text-[11px] font-medium px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-rose-400 text-[11px] font-medium px-1.5 py-0.5 rounded cursor-pointer transition-colors whitespace-nowrap shrink-0"
                 title="ออกจากระบบ"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">ออกจากระบบ</span>
               </button>
             </div>
+
+            {isAdmin && (
+              <button
+                onClick={() => handleOpenAdminModal('admins')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white shadow-xs transition-all cursor-pointer whitespace-nowrap shrink-0"
+                title="จัดการระบบและบัญชีผู้ใช้งาน (เฉพาะ Admin)"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>จัดการระบบ</span>
+              </button>
+            )}
 
             <button
               onClick={() => handleSyncGoogleSheet()}
@@ -1781,6 +2213,28 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Admin-Published System Announcement Banner */}
+      {systemAnnouncement && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="font-semibold">ประกาศจากผู้ดูแลระบบ:</span>
+              <span>{systemAnnouncement}</span>
+            </div>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => handleOpenAdminModal('settings')}
+                className="text-[11px] font-semibold text-amber-800 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                แก้ไขประกาศ
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Navigation Tabs */}
       <div className="bg-white border-b border-slate-200 shadow-xs">
@@ -2092,7 +2546,14 @@ export default function App() {
 
               <div className="flex items-center gap-3">
                 <button
-                  onClick={() => exportTransformersToExcel(filteredEligibleList.map(i => i.tr))}
+                  onClick={() =>
+                    exportTransformersToExcel(
+                      filteredEligibleList.map((i) => ({
+                        ...i.tr,
+                        status: getRightsizingPlanStatus(i.tr) || i.tr.status
+                      }))
+                    )
+                  }
                   className="inline-flex items-center gap-2 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
@@ -2132,62 +2593,81 @@ export default function App() {
                         </td>
                       </tr>
                     ) : (
-                      paginatedEligibleList.map(({ tr, evalRes }, idx) => (
-                        <tr key={tr.id} className="hover:bg-slate-50 transition-colors">
-                          <td className="py-2.5 px-2 text-center font-mono text-xs text-slate-500">
-                            {(targetPage - 1) * TARGET_ITEMS_PER_PAGE + idx + 1}
-                          </td>
-                          <td className="py-2.5 px-2 font-bold text-slate-900 font-mono whitespace-nowrap">
-                            <button
-                              onClick={() => handleShowTransformerOnMap(tr)}
-                              className="inline-flex items-center gap-1.5 text-slate-900 hover:text-emerald-700 hover:underline cursor-pointer group"
-                              title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
-                            >
-                              <span>{tr.trCode}</span>
-                              <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 transition-colors" />
-                            </button>
-                          </td>
-                          <td className="py-2.5 px-2 text-slate-800 font-medium whitespace-nowrap">{tr.feaOffice}</td>
-                          <td className="py-2.5 px-2 text-slate-700 text-xs">{tr.location || '-'}</td>
-                          <td className="py-2.5 px-2 text-center font-bold text-indigo-600 font-mono">{tr.ratedKva}</td>
-                          <td className="py-2.5 px-2 text-center font-mono text-xs font-medium text-slate-700">{format2Decimals(tr.year1LoadPct)}</td>
-                          <td className="py-2.5 px-2 text-center font-mono text-xs font-medium text-slate-700">{format2Decimals(tr.year2LoadPct)}</td>
-                          <td className="py-2.5 px-2 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/50">{format2Decimals(tr.year3LoadPct)}</td>
-                          <td className="py-2.5 px-2 text-center">
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 font-mono whitespace-nowrap">
-                              {evalRes.recommendedKva}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-2 text-center font-mono font-bold text-slate-800">
-                            {format2Decimals(evalRes.newLoadPct)}
-                          </td>
-                          <td className="py-2.5 px-2 text-center">
-                            <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap ${
-                              tr.status === 'Action Planned' 
-                                ? 'bg-indigo-100 text-indigo-800' 
-                                : 'bg-amber-100 text-amber-800'
-                            }`}>
-                              {tr.status === 'Action Planned' ? 'อนุมัติแผนแล้ว' : 'รอพิจารณา'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-2 text-center space-x-1 whitespace-nowrap">
-                            <button
-                              onClick={() => setSelectedTransformer(tr)}
-                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors cursor-pointer"
-                            >
-                              รายละเอียด
-                            </button>
-                            {tr.status !== 'Action Planned' && (
+                      paginatedEligibleList.map(({ tr, evalRes }, idx) => {
+                        const planStatus = getRightsizingPlanStatus(tr);
+                        return (
+                          <tr key={tr.id} className="hover:bg-slate-50 transition-colors">
+                            <td className="py-2.5 px-2 text-center font-mono text-xs text-slate-500">
+                              {(targetPage - 1) * TARGET_ITEMS_PER_PAGE + idx + 1}
+                            </td>
+                            <td className="py-2.5 px-2 font-bold text-slate-900 font-mono whitespace-nowrap">
                               <button
-                                onClick={() => handleApprovePlan(tr.id)}
-                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded transition-colors cursor-pointer"
+                                onClick={() => handleShowTransformerOnMap(tr)}
+                                className="inline-flex items-center gap-1.5 text-slate-900 hover:text-emerald-700 hover:underline cursor-pointer group"
+                                title="กดเพื่อดูตำแหน่งพิกัดบนแผนที่หม้อแปลง"
                               >
-                                อนุมัติแผน
+                                <span>{tr.trCode}</span>
+                                <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 transition-colors" />
                               </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                            <td className="py-2.5 px-2 text-slate-800 font-medium whitespace-nowrap">{tr.feaOffice}</td>
+                            <td className="py-2.5 px-2 text-slate-700 text-xs">{tr.location || '-'}</td>
+                            <td className="py-2.5 px-2 text-center font-bold text-indigo-600 font-mono">{tr.ratedKva}</td>
+                            <td className="py-2.5 px-2 text-center font-mono text-xs font-medium text-slate-700">{format2Decimals(tr.year1LoadPct)}</td>
+                            <td className="py-2.5 px-2 text-center font-mono text-xs font-medium text-slate-700">{format2Decimals(tr.year2LoadPct)}</td>
+                            <td className="py-2.5 px-2 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/50">{format2Decimals(tr.year3LoadPct)}</td>
+                            <td className="py-2.5 px-2 text-center">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 font-mono whitespace-nowrap">
+                                {evalRes.recommendedKva}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-2 text-center font-mono font-bold text-slate-800">
+                              {format2Decimals(evalRes.newLoadPct)}
+                            </td>
+                            <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                              {!planStatus ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap bg-amber-100 text-amber-800">
+                                  รอพิจารณา
+                                </span>
+                              ) : (
+                                <select
+                                  value={planStatus}
+                                  onChange={(e) => handleChangeRightsizingStatus(tr, e.target.value as PlanWorkStatus)}
+                                  className={`py-1 px-2 rounded-lg text-xs font-semibold border cursor-pointer focus:outline-none ${
+                                    planStatus === 'Completed'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : planStatus === 'In Progress'
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                        : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                  }`}
+                                >
+                                  {PLAN_WORK_STATUS_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2 text-center space-x-1 whitespace-nowrap">
+                              <button
+                                onClick={() => setSelectedTransformer(tr)}
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors cursor-pointer"
+                              >
+                                รายละเอียด
+                              </button>
+                              {!planStatus && isAdmin && (
+                                <button
+                                  onClick={() => handleApprovePlan(tr)}
+                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded transition-colors cursor-pointer"
+                                >
+                                  อนุมัติแผน
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -2526,18 +3006,28 @@ export default function App() {
                       >
                         ดูรายละเอียด
                       </button>
-                      {tr.status !== 'Action Planned' ? (
-                        <button
-                          onClick={() => handleApprovePlan(tr.id)}
-                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
-                        >
-                          อนุมัติแผนปรับลด
-                        </button>
-                      ) : (
-                        <span className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-semibold rounded-lg border border-indigo-200">
-                          อนุมัติแล้ว
-                        </span>
-                      )}
+                      {(() => {
+                        const planStatus = getRightsizingPlanStatus(tr);
+                        if (!planStatus) {
+                          return isAdmin ? (
+                            <button
+                              onClick={() => handleApprovePlan(tr)}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
+                            >
+                              อนุมัติแผนปรับลด
+                            </button>
+                          ) : (
+                            <span className="px-3 py-1.5 bg-amber-50 text-amber-800 text-xs font-semibold rounded-lg border border-amber-200">
+                              รอพิจารณา
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="px-3 py-1.5 bg-indigo-50 text-indigo-700 text-xs font-semibold rounded-lg border border-indigo-200">
+                            {getPlanWorkStatusLabel(planStatus)}
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))
@@ -2595,7 +3085,7 @@ export default function App() {
                 </p>
               </div>
               <button
-                onClick={() => exportTRMatchingToExcel(filteredMatches, matchSourceCondition)}
+                onClick={() => exportTRMatchingToExcel(filteredMatches, matchSourceCondition, 'TR_Matching_Report.csv', matchingStatusStringsMap)}
                 className="inline-flex items-center gap-2 h-9 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg shadow-xs transition-all cursor-pointer shrink-0 self-start"
               >
                 <Download className="w-4 h-4" />
@@ -2612,16 +3102,7 @@ export default function App() {
                   </label>
                   <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
                     <button
-                      onClick={() => {
-                        setMatchSourceCondition('rightsizing');
-                        if (
-                          matchRating !== 'all' &&
-                          !['100', '160', '250'].includes(matchRating) &&
-                          !rightsizingMatches.some(m => String(m.sourceTr.ratedKva) === matchRating)
-                        ) {
-                          setMatchRating('all');
-                        }
-                      }}
+                      onClick={() => setMatchSourceCondition('rightsizing')}
                       className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
                         matchSourceCondition === 'rightsizing'
                           ? 'bg-emerald-600 text-white shadow-xs'
@@ -2713,7 +3194,7 @@ export default function App() {
                     className="w-full h-9 px-3 text-xs border border-indigo-200 rounded-lg bg-indigo-50/40 text-indigo-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
                     <option value="all">ทุก กฟฟ.13 จุดรวมงาน</option>
-                    {hubOffices13.map(hub => (
+                    {matchHubOptions.map(hub => (
                       <option key={hub} value={hub}>{hub}</option>
                     ))}
                   </select>
@@ -2803,106 +3284,143 @@ export default function App() {
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">พิกัดเดิม (kVA)</th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">โหลดปัจจุบัน (%)</th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap bg-indigo-50/70 text-indigo-900">ระยะห่าง (km)</th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap leading-tight">สถานะ<br />แผนงาน</th>
                       <th className="py-2.5 px-3 text-center whitespace-nowrap">จัดการ</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 text-sm">
                     {paginatedMatches.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="py-8 text-center text-slate-500 text-sm">
+                        <td colSpan={11} className="py-8 text-center text-slate-500 text-sm">
                           ไม่พบการจับคู่หม้อแปลงตามเงื่อนไขในขณะนี้
                         </td>
                       </tr>
                     ) : (
-                      paginatedMatches.map(({ office, hubOffice, matchTier, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm }, idx) => (
-                        <tr key={`${sourceTr.id}_${targetTr.id}`} className="hover:bg-slate-50 transition-colors">
-                          <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
-                            {(matchPage - 1) * MATCH_ITEMS_PER_PAGE + idx + 1}
-                          </td>
-                          <td className="py-3 px-3 text-xs whitespace-nowrap">
-                            <div className="flex flex-col gap-0.5">
-                              <span
-                                className={`inline-flex items-center w-fit px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                  matchTier === 'office34'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : 'bg-indigo-100 text-indigo-800'
-                                }`}
-                              >
-                                {matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
-                              </span>
-                              <div className="font-semibold text-slate-800">
-                                {sourceTr.feaOffice === targetTr.feaOffice
-                                  ? office
-                                  : `${sourceTr.feaOffice} ↔ ${targetTr.feaOffice}`}
+                      paginatedMatches.map(({ office, hubOffice, matchTier, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm }, idx) => {
+                        const matchPlanStatus = getMatchingPlanStatus(sourceTr.trCode, targetTr.trCode);
+                        return (
+                          <tr key={`${sourceTr.id}_${targetTr.id}`} className="hover:bg-slate-50 transition-colors">
+                            <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
+                              {(matchPage - 1) * MATCH_ITEMS_PER_PAGE + idx + 1}
+                            </td>
+                            <td className="py-3 px-3 text-xs whitespace-nowrap">
+                              <div className="flex flex-col gap-0.5">
+                                <span
+                                  className={`inline-flex items-center w-fit px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    matchTier === 'office34'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-indigo-100 text-indigo-800'
+                                  }`}
+                                >
+                                  {matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
+                                </span>
+                                <div className="font-semibold text-slate-800">
+                                  {sourceTr.feaOffice === targetTr.feaOffice
+                                    ? office
+                                    : `${sourceTr.feaOffice} ↔ ${targetTr.feaOffice}`}
+                                </div>
+                                {hubOffice && (
+                                  <div className="text-[10px] text-indigo-600 font-medium">จุดรวมงาน: {hubOffice}</div>
+                                )}
                               </div>
-                              {hubOffice && (
-                                <div className="text-[10px] text-indigo-600 font-medium">จุดรวมงาน: {hubOffice}</div>
+                            </td>
+                            <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
+                              <button
+                                onClick={() =>
+                                  handleShowMatchedPairOnMap(
+                                    { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
+                                    'source'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
+                                title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
+                              >
+                                <span>{sourceTr.trCode}</span>
+                                <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
+                              </button>
+                              {sourceTr.feaOffice !== targetTr.feaOffice && (
+                                <div className="text-[10px] text-emerald-700/80 font-sans font-medium mt-0.5">{sourceTr.feaOffice}</div>
                               )}
-                            </div>
-                          </td>
-                          <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
-                            <button
-                              onClick={() =>
-                                handleShowMatchedPairOnMap(
-                                  { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
-                                  'source'
-                                )
-                              }
-                              className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
-                              title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
-                            >
-                              <span>{sourceTr.trCode}</span>
-                              <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
-                            </button>
-                            {sourceTr.feaOffice !== targetTr.feaOffice && (
-                              <div className="text-[10px] text-emerald-700/80 font-sans font-medium mt-0.5">{sourceTr.feaOffice}</div>
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-center font-mono text-xs whitespace-nowrap bg-emerald-50/30">
-                            <strong className="text-emerald-600">{sourceTr.ratedKva}</strong> → <strong className="text-rose-600">{sourceEval.recommendedKva}</strong>
-                          </td>
-                          <td className="py-3 px-3 text-center font-mono text-xs font-bold text-emerald-800 bg-emerald-50/30">
-                            <div>{format2Decimals(sourceTr.year3LoadPct)}</div>
-                            <div className="text-[10px] text-rose-600 font-sans font-medium">โหลดใหม่ {format2Decimals(sourceEval.newLoadPct)}%</div>
-                          </td>
-                          <td className="py-3 px-3 font-mono font-bold text-rose-700 text-xs whitespace-nowrap bg-rose-50/30">
-                            <button
-                              onClick={() =>
-                                handleShowMatchedPairOnMap(
-                                  { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
-                                  'target'
-                                )
-                              }
-                              className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-900 hover:underline cursor-pointer group"
-                              title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
-                            >
-                              <span>{targetTr.trCode}</span>
-                              <ExternalLink className="w-3.5 h-3.5 text-rose-500 group-hover:text-rose-800 transition-colors" />
-                            </button>
-                            {sourceTr.feaOffice !== targetTr.feaOffice && (
-                              <div className="text-[10px] text-rose-700/80 font-sans font-medium mt-0.5">{targetTr.feaOffice}</div>
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-600 whitespace-nowrap bg-rose-50/30">
-                            {targetTr.ratedKva}
-                          </td>
-                          <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-800 bg-rose-50/30">
-                            <div>{format2Decimals(targetTr.year3LoadPct)}</div>
-                            <div className="text-[10px] text-emerald-600 font-sans font-medium">โหลดใหม่ {format2Decimals(targetNewLoadPct)}%</div>
-                          </td>
-                          <td className="py-3 px-3 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/30 whitespace-nowrap">
-                            {distanceKm !== null ? `${distanceKm} km` : '-'}
-                          </td>
-                          <td className="py-3 px-3 text-center whitespace-nowrap space-x-1">
-                            <button
-                              onClick={() => setSelectedTransformer(sourceTr)}
-                              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors cursor-pointer"
-                            >
-                              รายละเอียด
-                            </button>
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs whitespace-nowrap bg-emerald-50/30">
+                              <strong className="text-emerald-600">{sourceTr.ratedKva}</strong> → <strong className="text-rose-600">{sourceEval.recommendedKva}</strong>
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-emerald-800 bg-emerald-50/30">
+                              <div>{format2Decimals(sourceTr.year3LoadPct)}</div>
+                              <div className="text-[10px] text-rose-600 font-sans font-medium">โหลดใหม่ {format2Decimals(sourceEval.newLoadPct)}%</div>
+                            </td>
+                            <td className="py-3 px-3 font-mono font-bold text-rose-700 text-xs whitespace-nowrap bg-rose-50/30">
+                              <button
+                                onClick={() =>
+                                  handleShowMatchedPairOnMap(
+                                    { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
+                                    'target'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-900 hover:underline cursor-pointer group"
+                                title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
+                              >
+                                <span>{targetTr.trCode}</span>
+                                <ExternalLink className="w-3.5 h-3.5 text-rose-500 group-hover:text-rose-800 transition-colors" />
+                              </button>
+                              {sourceTr.feaOffice !== targetTr.feaOffice && (
+                                <div className="text-[10px] text-rose-700/80 font-sans font-medium mt-0.5">{targetTr.feaOffice}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-600 whitespace-nowrap bg-rose-50/30">
+                              {targetTr.ratedKva}
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-800 bg-rose-50/30">
+                              <div>{format2Decimals(targetTr.year3LoadPct)}</div>
+                              <div className="text-[10px] text-emerald-600 font-sans font-medium">โหลดใหม่ {format2Decimals(targetNewLoadPct)}%</div>
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/30 whitespace-nowrap">
+                              {distanceKm !== null ? `${distanceKm} km` : '-'}
+                            </td>
+                            <td className="py-3 px-3 text-center whitespace-nowrap">
+                              {!matchPlanStatus ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap bg-amber-100 text-amber-800">
+                                  รอพิจารณา
+                                </span>
+                              ) : (
+                                <select
+                                  value={matchPlanStatus}
+                                  onChange={(e) => handleChangeMatchingStatus(sourceTr, targetTr, e.target.value as PlanWorkStatus)}
+                                  className={`py-1 px-2 rounded-lg text-xs font-semibold border cursor-pointer focus:outline-none ${
+                                    matchPlanStatus === 'Completed'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : matchPlanStatus === 'In Progress'
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                        : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                  }`}
+                                >
+                                  {PLAN_WORK_STATUS_OPTIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center whitespace-nowrap space-x-1">
+                              <button
+                                onClick={() => setSelectedTransformer(sourceTr)}
+                                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors cursor-pointer"
+                              >
+                                รายละเอียด
+                              </button>
+                              {!matchPlanStatus && isAdmin && (
+                                <button
+                                  onClick={() => handleApproveMatchingPlan(sourceTr, targetTr)}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded transition-colors cursor-pointer"
+                                >
+                                  อนุมัติแผน
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -3821,6 +4339,423 @@ export default function App() {
 
 
 
+
+      {/* Admin Management Console Modal */}
+      {showAdminModal && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 max-w-4xl w-full p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5 text-amber-700" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900">ศูนย์จัดการระบบผู้ดูแลระบบ (Admin Console)</h3>
+                  <p className="text-xs text-slate-500">ตรวจสอบผู้ดูแลระบบ 3 ท่าน จัดการบัญชีพนักงาน และตั้งค่าการซิงค์ข้อมูลระบบ</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdminModal(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Modal Sub-Navigation Tabs */}
+            <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminModalTab('admins');
+                  setAdminActionStatus(null);
+                }}
+                className={`py-2 px-3 text-xs font-semibold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  adminModalTab === 'admins'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>ผู้ดูแลระบบ (3 ท่าน)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminModalTab('users');
+                  setAdminActionStatus(null);
+                }}
+                className={`py-2 px-3 text-xs font-semibold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  adminModalTab === 'users'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>จัดการผู้ใช้งาน ({adminUsersList.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminModalTab('settings');
+                  setAdminActionStatus(null);
+                }}
+                className={`py-2 px-3 text-xs font-semibold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  adminModalTab === 'settings'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>ตั้งค่าระบบและชีท</span>
+              </button>
+            </div>
+
+            {adminActionStatus && (
+              <div
+                className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                  adminActionStatus.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {adminActionStatus.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                )}
+                <span>{adminActionStatus.text}</span>
+              </div>
+            )}
+
+            {/* Tab 1: Designated 3 Admins Roster */}
+            {adminModalTab === 'admins' && (
+              <div className="space-y-3">
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                  ระบบกำหนดสิทธิ์ Admin ถาวรสำหรับพนักงาน 3 ท่านตามรหัสพนักงาน เมื่อลงทะเบียนและเข้าสู่ระบบด้วยรหัสพนักงานและชื่อ-นามสกุลที่ตรงกัน จะได้รับสิทธิ์จัดการระบบทันที
+                </div>
+
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="py-2.5 px-3 font-semibold whitespace-nowrap">รหัสพนักงาน</th>
+                        <th className="py-2.5 px-3 font-semibold">ชื่อ - นามสกุล</th>
+                        <th className="py-2.5 px-3 font-semibold">สังกัด กฟฟ.</th>
+                        <th className="py-2.5 px-3 font-semibold">อีเมลที่ลงทะเบียน</th>
+                        <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">สถานะบัญชี</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {DESIGNATED_ADMINS.map((adm) => {
+                        const matched = adminUsersList.find((u) => u.employeeId === adm.employeeId);
+                        return (
+                          <tr key={adm.employeeId} className="hover:bg-slate-50/70">
+                            <td className="py-3 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                              {adm.employeeId}
+                            </td>
+                            <td className="py-3 px-3 font-semibold text-slate-900">{adm.fullName}</td>
+                            <td className="py-3 px-3 text-slate-600">{matched?.feaOffice || '-'}</td>
+                            <td className="py-3 px-3 font-mono text-slate-600">{matched?.email || '-'}</td>
+                            <td className="py-3 px-3 text-right whitespace-nowrap">
+                              {matched ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[11px]">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>ลงทะเบียนแล้ว</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 font-medium text-[11px]">
+                                  <span>รอลงทะเบียน</span>
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Tab 2: All Registered Users Management */}
+            {adminModalTab === 'users' && (
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={adminUserSearch}
+                      onChange={(e) => setAdminUserSearch(e.target.value)}
+                      placeholder="ค้นหารหัสพนักงาน ชื่อ-นามสกุล กฟฟ. หรืออีเมล..."
+                      className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenAdminModal('users')}
+                    disabled={loadingAdminUsers}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingAdminUsers ? 'animate-spin' : ''}`} />
+                    <span>รีเฟรชรายชื่อ</span>
+                  </button>
+                </div>
+
+                <div className="border border-slate-200 rounded-xl overflow-hidden max-h-80 overflow-y-auto">
+                  {loadingAdminUsers ? (
+                    <div className="py-12 text-center text-xs text-slate-500">กำลังโหลดข้อมูลบัญชีพนักงาน...</div>
+                  ) : (() => {
+                    const q = adminUserSearch.trim().toLowerCase();
+                    const filtered = adminUsersList.filter((u) => {
+                      if (!q) return true;
+                      return (
+                        u.employeeId.toLowerCase().includes(q) ||
+                        u.fullName.toLowerCase().includes(q) ||
+                        u.feaOffice.toLowerCase().includes(q) ||
+                        u.email.toLowerCase().includes(q)
+                      );
+                    });
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="py-12 text-center text-xs text-slate-500">
+                          {adminUsersList.length === 0
+                            ? 'ยังไม่มีบัญชีพนักงานที่ลงทะเบียนผ่านแบบฟอร์มในระบบ'
+                            : 'ไม่พบบัญชีพนักงานที่ตรงกับคำค้นหา'}
+                        </div>
+                      );
+                    }
+                    return (
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0 z-10">
+                          <tr>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">รหัสพนักงาน</th>
+                            <th className="py-2.5 px-3 font-semibold">ชื่อ-นามสกุล</th>
+                            <th className="py-2.5 px-3 font-semibold">สังกัด กฟฟ.</th>
+                            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">สิทธิ์</th>
+                            <th className="py-2.5 px-3 font-semibold">อีเมล</th>
+                            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">จัดการ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filtered.map((emp) => {
+                            const isEditing = editingEmpUid === emp.uid;
+                            return (
+                              <tr key={emp.uid} className="hover:bg-slate-50/80">
+                                <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                  {emp.employeeId || '-'}
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-800">
+                                  {isEditing ? (
+                                    <input
+                                      type="text"
+                                      value={editingEmpName}
+                                      onChange={(e) => setEditingEmpName(e.target.value)}
+                                      className="w-full px-2 py-1 text-xs border border-amber-300 rounded-md bg-white"
+                                    />
+                                  ) : (
+                                    emp.fullName || '-'
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-600">
+                                  {isEditing ? (
+                                    <select
+                                      value={editingEmpOffice}
+                                      onChange={(e) => setEditingEmpOffice(e.target.value)}
+                                      className="w-full px-2 py-1 text-xs border border-amber-300 rounded-md bg-white"
+                                    >
+                                      {USER_AFFILIATION_OFFICES.map((off) => (
+                                        <option key={off} value={off}>{off}</option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    emp.feaOffice || '-'
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 whitespace-nowrap">
+                                  {emp.role === 'admin' ? (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                                      Admin
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium">
+                                      พนักงาน
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-slate-600">{emp.email || '-'}</td>
+                                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {isEditing ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={savingEmpEdit}
+                                          onClick={() => handleSaveEmployeeEdit(emp)}
+                                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                        >
+                                          บันทึก
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingEmpUid(null)}
+                                          className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium cursor-pointer"
+                                        >
+                                          ยกเลิก
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingEmpUid(emp.uid);
+                                            setEditingEmpName(emp.fullName);
+                                            setEditingEmpOffice(emp.feaOffice || USER_AFFILIATION_OFFICES[0]);
+                                          }}
+                                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-medium cursor-pointer whitespace-nowrap shrink-0"
+                                          title="แก้ไขข้อมูลพนักงาน"
+                                        >
+                                          <Pencil className="w-3 h-3" />
+                                          <span>แก้ไข</span>
+                                        </button>
+                                        {emp.email && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleAdminSendReset(emp.email)}
+                                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-amber-50 hover:text-amber-800 text-slate-700 border border-slate-200 hover:border-amber-200 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                          >
+                                            <Mail className="w-3 h-3" />
+                                            <span>รีเซ็ตรหัสผ่าน</span>
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    );
+                  })()}
+                </div>
+              </div>
+            )}
+
+            {/* Tab 3: System Config (Admin Settings) */}
+            {adminModalTab === 'settings' && (
+              <form onSubmit={handleSaveSystemConfig} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-slate-700">ชีทหลัก (ปีปัจจุบัน)</label>
+                    <input
+                      type="text"
+                      required
+                      value={configBaseTab}
+                      onChange={(e) => setConfigBaseTab(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-slate-700">ชีทข้อมูล 1 ปีก่อน</label>
+                    <input
+                      type="text"
+                      value={configPrior1Tab}
+                      onChange={(e) => setConfigPrior1Tab(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-semibold text-slate-700">ชีทข้อมูล 2 ปีก่อน</label>
+                    <input
+                      type="text"
+                      value={configPrior2Tab}
+                      onChange={(e) => setConfigPrior2Tab(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    ประกาศแจ้งเตือนหน้าแรกสำหรับผู้ใช้งานทุกคน (ปล่อยว่างเพื่อซ่อนประกาศ)
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={400}
+                    value={configAnnouncement}
+                    onChange={(e) => setConfigAnnouncement(e.target.value)}
+                    placeholder="เช่น กำหนดส่งแผนปรับลดขนาดหม้อแปลงประจำไตรมาสภายในวันที่..."
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSyncGoogleSheet(undefined, configBaseTab, configPrior1Tab, configPrior2Tab)}
+                    disabled={isSyncing}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                    <span>ซิงค์ข้อมูลชีทตามค่านี้ทันที</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingConfig}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-amber-600 hover:bg-amber-500 text-white shadow-xs cursor-pointer disabled:opacity-60"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{savingConfig ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่าระบบ'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+              <span>บัญชีที่ลงทะเบียนแล้วในระบบ: {adminUsersList.length} บัญชี</span>
+              <button
+                type="button"
+                onClick={() => setShowAdminModal(false)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                ปิดหน้าต่าง
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Plan Status Inline Toast */}
+      {planToast && (
+        <div className="fixed bottom-5 right-5 z-50 max-w-md">
+          <div
+            className={`px-4 py-3 rounded-xl shadow-lg border text-xs font-medium flex items-center gap-2.5 ${
+              planToast.type === 'success'
+                ? 'bg-emerald-900 text-white border-emerald-700'
+                : 'bg-rose-900 text-white border-rose-700'
+            }`}
+          >
+            {planToast.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />
+            )}
+            <span>{planToast.text}</span>
+            <button
+              type="button"
+              onClick={() => setPlanToast(null)}
+              className="ml-1 text-white/70 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       <footer className="bg-white border-t border-slate-200 py-4 text-center text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4 space-y-1">

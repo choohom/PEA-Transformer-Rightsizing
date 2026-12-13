@@ -12,29 +12,41 @@ import {
   CheckCircle2,
   ArrowLeft,
   ExternalLink,
-  LogIn
+  LogIn,
+  ShieldCheck
 } from 'lucide-react';
-import { PEA_OFFICES } from '../data/mockTransformers';
+import { USER_AFFILIATION_OFFICES } from '../data/mockTransformers';
 import {
   loginWithEmployeeOrEmail,
   registerEmployeeAccount,
   sendEmployeePasswordReset,
+  adminLoginWithIdentifierOrEmail,
+  getDesignatedAdminByEmployeeId,
+  DESIGNATED_ADMINS,
   EmployeeProfile
 } from '../services/firebaseAuth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-type AuthViewMode = 'login' | 'register' | 'forgot';
+type AuthViewMode = 'login' | 'register' | 'forgot' | 'admin';
 
 interface AuthGateScreenProps {
   onLoginSuccess: (profile: EmployeeProfile | null) => void;
+  onAdminLoginSuccess: (profile: EmployeeProfile | null) => void;
   onGoogleLogin: () => Promise<void>;
+  onAdminGoogleLogin: () => Promise<void>;
   isGoogleLoggingIn: boolean;
+  externalError?: string;
+  onClearExternalError?: () => void;
 }
 
 export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   onLoginSuccess,
+  onAdminLoginSuccess,
   onGoogleLogin,
-  isGoogleLoggingIn
+  onAdminGoogleLogin,
+  isGoogleLoggingIn,
+  externalError = '',
+  onClearExternalError
 }) => {
   const [mode, setMode] = useState<AuthViewMode>('login');
 
@@ -43,10 +55,15 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
 
+  // Admin login form state
+  const [adminIdentifier, setAdminIdentifier] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
+
   // Register form state
   const [regEmployeeId, setRegEmployeeId] = useState('');
   const [regFullName, setRegFullName] = useState('');
-  const [regOffice, setRegOffice] = useState(PEA_OFFICES[0]);
+  const [regOffice, setRegOffice] = useState(USER_AFFILIATION_OFFICES[0]);
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
@@ -61,9 +78,13 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [showProviderSetupHint, setShowProviderSetupHint] = useState(false);
 
+  const activeError = errorMsg || externalError;
+  const matchedAdminOnReg = getDesignatedAdminByEmployeeId(regEmployeeId);
+
   const switchMode = (nextMode: AuthViewMode) => {
     setMode(nextMode);
     setErrorMsg('');
+    if (onClearExternalError) onClearExternalError();
     setShowProviderSetupHint(false);
     if (nextMode !== 'forgot') {
       setResetSentEmail('');
@@ -142,11 +163,53 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
 
   const handleGoogleSignInClick = async () => {
     setErrorMsg('');
+    if (onClearExternalError) onClearExternalError();
     setShowProviderSetupHint(false);
     try {
       await onGoogleLogin();
     } catch (err: any) {
       setErrorMsg(err?.message || 'เข้าสู่ระบบ Google ไม่สำเร็จ');
+    }
+  };
+
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    if (onClearExternalError) onClearExternalError();
+    setShowProviderSetupHint(false);
+    setSubmitting(true);
+    try {
+      const result = await adminLoginWithIdentifierOrEmail({
+        identifier: adminIdentifier,
+        password: adminPassword
+      });
+      onAdminLoginSuccess(result.profile);
+    } catch (err: any) {
+      if (err?.code === 'auth/operation-not-allowed') {
+        setShowProviderSetupHint(true);
+      }
+      setErrorMsg(err?.message || 'เข้าสู่ระบบ Admin ไม่สำเร็จ');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAdminGoogleSignInClick = async () => {
+    setErrorMsg('');
+    if (onClearExternalError) onClearExternalError();
+    setShowProviderSetupHint(false);
+    try {
+      await onAdminGoogleLogin();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'เข้าสู่ระบบ Admin ด้วย Google ไม่สำเร็จ');
+    }
+  };
+
+  const handleRegEmployeeIdChange = (value: string) => {
+    setRegEmployeeId(value);
+    const matched = getDesignatedAdminByEmployeeId(value);
+    if (matched) {
+      setRegFullName(matched.fullName);
     }
   };
 
@@ -171,7 +234,7 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
           </div>
           <div>
             <h1 className="font-bold text-lg tracking-tight text-white">PEA Transformer Rightsizing</h1>
-            <p className="text-xs text-slate-400">การไฟฟ้าส่วนภูมิภาค · ระบบวิเคราะห์และวางแผนปรับลดขนาดหม้อแปลง 34 กฟฟ.</p>
+            <p className="text-xs text-slate-400">การไฟฟ้าส่วนภูมิภาค · ระบบวิเคราะห์และวางแผนปรับลดขนาดหม้อแปลงจำหน่าย 34 กฟฟ.</p>
           </div>
         </div>
 
@@ -210,7 +273,7 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10 lg:p-14">
         <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-8 space-y-6">
           {/* Header & Segmented Switch */}
-          {mode !== 'forgot' ? (
+          {mode === 'login' || mode === 'register' ? (
             <div className="space-y-4">
               <div>
                 <h2 className="text-xl font-bold text-slate-900">
@@ -248,6 +311,28 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                 </button>
               </div>
             </div>
+          ) : mode === 'admin' ? (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>กลับไปหน้าเข้าสู่ระบบพนักงาน</span>
+              </button>
+              <div className="flex items-center gap-2.5 pt-1">
+                <div className="w-9 h-9 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5 text-amber-700" />
+                </div>
+                <div>
+                  <h2 className="text-xl font-bold text-slate-900">เข้าสู่ระบบผู้ดูแลระบบ (Admin)</h2>
+                  <p className="text-xs text-slate-500">
+                    สำหรับผู้ดูแลระบบในการตรวจสอบสิทธิ์และจัดการระบบ
+                  </p>
+                </div>
+              </div>
+            </div>
           ) : (
             <div className="space-y-2">
               <button
@@ -266,11 +351,11 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
           )}
 
           {/* Inline Error Alert */}
-          {errorMsg && (
+          {activeError && (
             <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-2">
               <div className="flex items-start gap-2">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{errorMsg}</span>
+                <span className="leading-relaxed">{activeError}</span>
               </div>
               {showProviderSetupHint && (
                 <div className="pt-2 border-t border-rose-200/80 text-[11px] text-rose-700 space-y-1.5">
@@ -379,6 +464,16 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                 <span>{isGoogleLoggingIn ? 'กำลังเชื่อมต่อบัญชี Google...' : 'เข้าสู่ระบบด้วยบัญชี Google'}</span>
               </button>
 
+              <button
+                type="button"
+                onClick={() => switchMode('admin')}
+                disabled={submitting || isGoogleLoggingIn}
+                className="w-full h-10 bg-amber-50 hover:bg-amber-100/80 border border-amber-200 text-amber-900 text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>เข้าสู่ระบบสำหรับ Admin</span>
+              </button>
+
               <div className="pt-2 text-center text-xs text-slate-500 flex items-center justify-center gap-3">
                 <span>ยังไม่มีบัญชี?</span>
                 <button
@@ -403,6 +498,15 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
           {/* Mode 2: REGISTER */}
           {mode === 'register' && (
             <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+              {matchedAdminOnReg && (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    พบรหัสพนักงานสิทธิ์ผู้ดูแลระบบ (Admin): <strong>{matchedAdminOnReg.fullName}</strong>
+                  </span>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label htmlFor="reg-employee-id" className="block text-xs font-semibold text-slate-700">
@@ -415,7 +519,7 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                       type="text"
                       required
                       value={regEmployeeId}
-                      onChange={(e) => setRegEmployeeId(e.target.value)}
+                      onChange={(e) => handleRegEmployeeIdChange(e.target.value)}
                       placeholder="เช่น 501234"
                       className="w-full h-10 pl-9 pr-3 text-xs border border-slate-200 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600"
                     />
@@ -453,7 +557,7 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                     onChange={(e) => setRegOffice(e.target.value)}
                     className="w-full h-10 pl-9 pr-3 text-xs border border-slate-200 rounded-xl bg-white text-slate-900 focus:outline-none focus:border-emerald-600"
                   >
-                    {PEA_OFFICES.map((off) => (
+                    {USER_AFFILIATION_OFFICES.map((off) => (
                       <option key={off} value={off}>
                         {off}
                       </option>
@@ -597,6 +701,119 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                 </>
               )}
             </form>
+          )}
+
+          {/* Mode 4: ADMIN LOGIN */}
+          {mode === 'admin' && (
+            <div className="space-y-4">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-700">รายชื่อผู้ดูแลระบบที่กำหนดสิทธิ์ไว้ (Admin)</div>
+                <div className="space-y-1 text-[11px] text-slate-600">
+                  {DESIGNATED_ADMINS.map((adm) => (
+                    <div key={adm.employeeId} className="flex items-center justify-between gap-2">
+                      <span>{adm.fullName}</span>
+                      <span className="font-mono font-semibold text-slate-800">{adm.employeeId}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleAdminGoogleSignInClick}
+                disabled={submitting || isGoogleLoggingIn}
+                className="w-full h-11 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{isGoogleLoggingIn ? 'กำลังตรวจสอบสิทธิ์ Admin...' : 'เข้าสู่ระบบ Admin ด้วยบัญชี Google'}</span>
+              </button>
+
+              <div className="relative py-1">
+                <div className="absolute inset-0 flex items-center">
+                  <div className="w-full border-t border-slate-200" />
+                </div>
+                <div className="relative flex justify-center text-xs">
+                  <span className="bg-white px-3 text-slate-400">หรือเข้าสู่ระบบด้วยรหัสพนักงาน Admin</span>
+                </div>
+              </div>
+
+              <form onSubmit={handleAdminSubmit} className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <label htmlFor="admin-identifier" className="block text-xs font-semibold text-slate-700">
+                    รหัสพนักงาน Admin หรือ อีเมล
+                  </label>
+                  <div className="relative">
+                    <BadgeCheck className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="admin-identifier"
+                      type="text"
+                      required
+                      value={adminIdentifier}
+                      onChange={(e) => setAdminIdentifier(e.target.value)}
+                      placeholder="เช่น 499965, 500412, 505759 หรืออีเมล"
+                      autoComplete="username"
+                      className="w-full h-11 pl-9 pr-3 text-sm border border-slate-200 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/15"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="admin-password" className="block text-xs font-semibold text-slate-700">
+                      รหัสผ่าน
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => switchMode('forgot')}
+                      className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+                    >
+                      ลืมรหัสผ่าน?
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="admin-password"
+                      type={showAdminPassword ? 'text' : 'password'}
+                      required
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      placeholder="กรอกรหัสผ่าน"
+                      autoComplete="current-password"
+                      className="w-full h-11 pl-9 pr-10 text-sm border border-slate-200 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/15"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      aria-label={showAdminPassword ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                    >
+                      {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting || isGoogleLoggingIn}
+                  className="w-full h-11 bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{submitting ? 'กำลังตรวจสอบสิทธิ์...' : 'เข้าสู่ระบบ Admin'}</span>
+                </button>
+              </form>
+
+              <div className="pt-1 text-center text-[11px] text-slate-500">
+                <span>หาก Admin ยังไม่เคยตั้งรหัสผ่านในระบบ </span>
+                <button
+                  type="button"
+                  onClick={() => switchMode('register')}
+                  className="font-semibold text-emerald-700 hover:text-emerald-800 hover:underline cursor-pointer"
+                >
+                  ลงทะเบียนด้วยรหัสพนักงาน Admin
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>

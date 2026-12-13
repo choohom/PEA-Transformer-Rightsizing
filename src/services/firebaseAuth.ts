@@ -13,13 +13,20 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  collection,
   doc,
   getDoc,
+  getDocs,
   getDocFromServer,
+  setDoc,
   updateDoc,
   writeBatch,
+  query,
+  where,
+  limit,
   serverTimestamp
 } from 'firebase/firestore';
+import type { PlanWorkStatus } from '../data/mockTransformers';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
@@ -91,13 +98,53 @@ async function testConnection() {
 }
 void testConnection();
 
+export const ADMIN_BOOTSTRAP_EMAIL = 'choohom@gmail.com';
+
+export interface DesignatedAdminInfo {
+  employeeId: string;
+  fullName: string;
+  positionNote: string;
+}
+
+export const DESIGNATED_ADMINS: ReadonlyArray<DesignatedAdminInfo> = [
+  { employeeId: '499965', fullName: 'กิตติ ชูหอม', positionNote: 'ผู้ดูแลระบบ (Admin)' },
+  { employeeId: '500412', fullName: 'อนุพงศ์ ตรังคนิเวศ', positionNote: 'ผู้ดูแลระบบ (Admin)' },
+  { employeeId: '505759', fullName: 'ซุลกอรนัย ฮูลู', positionNote: 'ผู้ดูแลระบบ (Admin)' }
+];
+
+export function normalizeThaiName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ');
+}
+
+export function getDesignatedAdminByEmployeeId(employeeId: string): DesignatedAdminInfo | undefined {
+  const cleanId = employeeId.trim();
+  return DESIGNATED_ADMINS.find((a) => a.employeeId === cleanId);
+}
+
+export function isDesignatedAdminIdentity(employeeId?: string | null, fullName?: string | null): boolean {
+  if (!employeeId || !fullName) return false;
+  const admin = getDesignatedAdminByEmployeeId(employeeId);
+  if (!admin) return false;
+  return normalizeThaiName(fullName) === admin.fullName;
+}
+
 export interface EmployeeProfile {
   uid: string;
   employeeId: string;
   fullName: string;
   feaOffice: string;
   email: string;
-  role: 'employee';
+  role: 'employee' | 'admin';
+}
+
+export interface SystemConfig {
+  settingId: string;
+  baseSheetTab: string;
+  prior1SheetTab: string;
+  prior2SheetTab: string;
+  announcement: string;
+  updatedByUid: string;
+  updatedByName: string;
 }
 
 const EMPLOYEE_ID_PATTERN = /^[a-zA-Z0-9_-]{3,32}$/;
@@ -211,7 +258,11 @@ function mapFirebaseAuthError(error: any, fallbackMessage: string): AuthActionEr
     case 'auth/too-many-requests':
       return new AuthActionError('มีการพยายามเข้าสู่ระบบหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่', code);
     case 'auth/popup-closed-by-user':
-      return new AuthActionError('ยกเลิกการเข้าสู่ระบบด้วยบัญชี Google', code);
+      return new AuthActionError('ยกเลิกการเข้าสู่ระบบด้วยบัญชี Google (ปิดหน้าต่างเข้าสู่ระบบ)', code);
+    case 'auth/cancelled-popup-request':
+      return new AuthActionError('มีการเปิดหน้าต่างเข้าสู่ระบบซ้อนกัน กรุณาลองกดอีกครั้ง', code);
+    case 'auth/popup-blocked':
+      return new AuthActionError('เบราว์เซอร์บล็อกหน้าต่าง Pop-up กรุณาอนุญาต Pop-up หรือเข้าสู่ระบบด้วยรหัสพนักงาน/รหัสผ่าน', code);
     default:
       return new AuthActionError(error?.message || fallbackMessage, code || 'auth/unknown');
   }
@@ -260,13 +311,14 @@ export const fetchUserProfile = async (uid: string): Promise<EmployeeProfile | n
     const snap = await getDoc(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     const data = snap.data();
+    const roleVal = data.role === 'admin' ? 'admin' : 'employee';
     return {
       uid: String(data.uid || uid),
       employeeId: String(data.employeeId || ''),
       fullName: String(data.fullName || ''),
       feaOffice: String(data.feaOffice || ''),
       email: String(data.email || ''),
-      role: 'employee'
+      role: roleVal
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -281,7 +333,7 @@ export const registerEmployeeAccount = async (input: {
   password: string;
 }): Promise<{ user: User; profile: EmployeeProfile }> => {
   const employeeId = input.employeeId.trim();
-  const fullName = input.fullName.trim();
+  const fullName = normalizeThaiName(input.fullName);
   const feaOffice = input.feaOffice.trim();
   const email = input.email.trim().toLowerCase();
   const password = input.password;
@@ -301,6 +353,15 @@ export const registerEmployeeAccount = async (input: {
   if (password.length < 6) {
     throw new AuthActionError('รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร', 'auth/weak-password');
   }
+
+  const designatedAdmin = getDesignatedAdminByEmployeeId(employeeId);
+  if (designatedAdmin && fullName !== designatedAdmin.fullName) {
+    throw new AuthActionError(
+      `รหัสพนักงาน ${employeeId} เป็นบัญชีผู้ดูแลระบบ กรุณากรอกชื่อ-นามสกุลให้ตรงกับ "${designatedAdmin.fullName}"`,
+      'auth/admin-name-mismatch'
+    );
+  }
+  const assignedRole: 'employee' | 'admin' = designatedAdmin ? 'admin' : 'employee';
 
   // Check if employeeId already registered in vault
   const vaultPath = `employeeKeyVault/${employeeId}`;
@@ -334,7 +395,7 @@ export const registerEmployeeAccount = async (input: {
       fullName,
       feaOffice,
       email,
-      role: 'employee',
+      role: assignedRole,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
     });
@@ -360,7 +421,7 @@ export const registerEmployeeAccount = async (input: {
       fullName,
       feaOffice,
       email,
-      role: 'employee'
+      role: assignedRole
     }
   };
 };
@@ -463,20 +524,368 @@ export const sendEmployeePasswordReset = async (email: string): Promise<void> =>
   }
 };
 
+export const checkIsAdminUser = async (
+  user: User | null,
+  knownProfile?: EmployeeProfile | null
+): Promise<boolean> => {
+  if (!user) return false;
+  if (user.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL && user.emailVerified) {
+    return true;
+  }
+  const profile = knownProfile !== undefined ? knownProfile : await fetchUserProfile(user.uid);
+  if (profile && (profile.role === 'admin' || isDesignatedAdminIdentity(profile.employeeId, profile.fullName))) {
+    return true;
+  }
+  const path = `admins/${user.uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'admins', user.uid));
+    return snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+};
+
+export const adminLoginWithIdentifierOrEmail = async (input: {
+  identifier: string;
+  password: string;
+}): Promise<{ user: User; profile: EmployeeProfile | null }> => {
+  const result = await loginWithEmployeeOrEmail({
+    identifier: input.identifier,
+    password: input.password
+  });
+
+  const isAdmin = await checkIsAdminUser(result.user, result.profile);
+  if (!isAdmin) {
+    await signOut(auth);
+    throw new AuthActionError(
+      'บัญชีนี้ไม่มีสิทธิ์ผู้ดูแลระบบ (Admin) — สิทธิ์ Admin กำหนดเฉพาะรหัสพนักงาน 499965, 500412, 505759 หรืออีเมลผู้ดูแลระบบ',
+      'auth/not-admin'
+    );
+  }
+
+  return result;
+};
+
+const adminGoogleProvider = new GoogleAuthProvider();
+adminGoogleProvider.setCustomParameters({
+  prompt: 'select_account'
+});
+
+export const adminGoogleSignIn = async (): Promise<{ user: User; profile: EmployeeProfile | null; accessToken: string | null }> => {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, adminGoogleProvider);
+    const profile = await fetchUserProfile(result.user.uid);
+    const isAdmin = await checkIsAdminUser(result.user, profile);
+    if (!isAdmin) {
+      await logout();
+      throw new AuthActionError('บัญชี Google นี้ไม่มีสิทธิ์ผู้ดูแลระบบ (Admin)', 'auth/not-admin');
+    }
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const token = credential?.accessToken || null;
+    if (token) {
+      cachedAccessToken = token;
+      sessionStorage.setItem('g_sheets_access_token', token);
+    }
+    return { user: result.user, profile, accessToken: token };
+  } catch (error: any) {
+    if (error instanceof AuthActionError) {
+      throw error;
+    }
+    const code = error?.code || '';
+    if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      console.warn('Admin Google sign-in warning:', code || error?.message);
+    }
+    throw mapFirebaseAuthError(error, 'เข้าสู่ระบบ Admin ด้วย Google ไม่สำเร็จ');
+  } finally {
+    isSigningIn = false;
+  }
+};
+
+export const fetchAllEmployeeProfiles = async (): Promise<EmployeeProfile[]> => {
+  const path = 'users';
+  try {
+    const q = query(collection(db, 'users'), limit(50));
+    const snapshot = await getDocs(q);
+    return snapshot.docs.map((d) => {
+      const data = d.data();
+      const roleVal = data.role === 'admin' || isDesignatedAdminIdentity(String(data.employeeId || ''), String(data.fullName || ''))
+        ? 'admin'
+        : 'employee';
+      return {
+        uid: String(data.uid || d.id),
+        employeeId: String(data.employeeId || ''),
+        fullName: String(data.fullName || ''),
+        feaOffice: String(data.feaOffice || ''),
+        email: String(data.email || ''),
+        role: roleVal
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+};
+
+export const adminUpdateEmployeeProfile = async (
+  uid: string,
+  updates: { fullName: string; feaOffice: string; role: 'employee' | 'admin' }
+): Promise<void> => {
+  const cleanName = normalizeThaiName(updates.fullName);
+  const cleanOffice = updates.feaOffice.trim();
+  if (!cleanName || cleanName.length > 120) {
+    throw new AuthActionError('ชื่อ-นามสกุลต้องมีความยาว 1–120 ตัวอักษร', 'auth/invalid-name');
+  }
+  if (!cleanOffice || cleanOffice.length > 80) {
+    throw new AuthActionError('กรุณาเลือกสังกัด กฟฟ.', 'auth/invalid-office');
+  }
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      fullName: cleanName,
+      feaOffice: cleanOffice,
+      role: updates.role,
+      updatedAt: serverTimestamp()
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+};
+
+export const fetchSystemConfig = async (): Promise<SystemConfig | null> => {
+  const path = 'systemConfig/settings';
+  try {
+    const snap = await getDoc(doc(db, 'systemConfig', 'settings'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      settingId: String(data.settingId || 'settings'),
+      baseSheetTab: String(data.baseSheetTab || 'ข้อมูลปีปัจจุบัน'),
+      prior1SheetTab: String(data.prior1SheetTab || 'ข้อมูล 1 ปีก่อน'),
+      prior2SheetTab: String(data.prior2SheetTab || 'ข้อมูล 2 ปีก่อน'),
+      announcement: String(data.announcement || ''),
+      updatedByUid: String(data.updatedByUid || ''),
+      updatedByName: String(data.updatedByName || '')
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+};
+
+export const saveSystemConfig = async (input: {
+  baseSheetTab: string;
+  prior1SheetTab: string;
+  prior2SheetTab: string;
+  announcement: string;
+  updatedByUid: string;
+  updatedByName: string;
+}): Promise<SystemConfig> => {
+  const baseSheetTab = input.baseSheetTab.trim().slice(0, 120);
+  const prior1SheetTab = input.prior1SheetTab.trim().slice(0, 120);
+  const prior2SheetTab = input.prior2SheetTab.trim().slice(0, 120);
+  const announcement = input.announcement.trim().slice(0, 400);
+  const updatedByUid = input.updatedByUid.trim();
+  const updatedByName = (input.updatedByName.trim() || 'Admin').slice(0, 120);
+
+  if (!baseSheetTab) {
+    throw new AuthActionError('กรุณาระบุชื่อชีทหลัก (ปีปัจจุบัน)', 'config/invalid-base-tab');
+  }
+
+  const ref = doc(db, 'systemConfig', 'settings');
+  const path = 'systemConfig/settings';
+  try {
+    const existingSnap = await getDoc(ref);
+    if (!existingSnap.exists()) {
+      await setDoc(ref, {
+        settingId: 'settings',
+        baseSheetTab,
+        prior1SheetTab,
+        prior2SheetTab,
+        announcement,
+        updatedByUid,
+        updatedByName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await updateDoc(ref, {
+        baseSheetTab,
+        prior1SheetTab,
+        prior2SheetTab,
+        announcement,
+        updatedByUid,
+        updatedByName,
+        updatedAt: serverTimestamp()
+      });
+    }
+    return {
+      settingId: 'settings',
+      baseSheetTab,
+      prior1SheetTab,
+      prior2SheetTab,
+      announcement,
+      updatedByUid,
+      updatedByName
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+};
+
+export interface PlanStatusRecord {
+  planId: string;
+  planType: 'rightsizing' | 'matching';
+  trCode: string;
+  targetTrCode: string;
+  status: PlanWorkStatus;
+  approvedByUid: string;
+  approvedByName: string;
+  updatedByUid: string;
+  updatedByName: string;
+}
+
+const sanitizePlanIdPart = (val: string): string =>
+  val.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'unknown';
+
+export const buildRightsizingPlanId = (trCode: string): string =>
+  `rt_${sanitizePlanIdPart(trCode)}`.slice(0, 120);
+
+export const buildMatchingPlanId = (sourceTrCode: string, targetTrCode: string): string =>
+  `tm_${sanitizePlanIdPart(sourceTrCode)}__${sanitizePlanIdPart(targetTrCode)}`.slice(0, 120);
+
+export const fetchAllPlanStatuses = async (): Promise<Record<string, PlanStatusRecord>> => {
+  const path = 'planStatuses';
+  try {
+    const [rtSnap, tmSnap] = await Promise.all([
+      getDocs(query(collection(db, 'planStatuses'), where('planType', '==', 'rightsizing'), limit(500))),
+      getDocs(query(collection(db, 'planStatuses'), where('planType', '==', 'matching'), limit(500)))
+    ]);
+    const result: Record<string, PlanStatusRecord> = {};
+    [...rtSnap.docs, ...tmSnap.docs].forEach((d) => {
+      const data = d.data();
+      const rawStatus = data.status;
+      const validStatus: PlanWorkStatus =
+        rawStatus === 'In Progress' || rawStatus === 'Completed' ? rawStatus : 'Action Planned';
+      const rec: PlanStatusRecord = {
+        planId: String(data.planId || d.id),
+        planType: data.planType === 'matching' ? 'matching' : 'rightsizing',
+        trCode: String(data.trCode || ''),
+        targetTrCode: String(data.targetTrCode || ''),
+        status: validStatus,
+        approvedByUid: String(data.approvedByUid || ''),
+        approvedByName: String(data.approvedByName || ''),
+        updatedByUid: String(data.updatedByUid || ''),
+        updatedByName: String(data.updatedByName || '')
+      };
+      result[rec.planId] = rec;
+    });
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+};
+
+export const approvePlanInFirestore = async (input: {
+  planId: string;
+  planType: 'rightsizing' | 'matching';
+  trCode: string;
+  targetTrCode?: string;
+  actorUid: string;
+  actorName: string;
+}): Promise<PlanStatusRecord> => {
+  const planId = input.planId.trim().slice(0, 120);
+  const trCode = input.trCode.trim().slice(0, 64);
+  const targetTrCode = (input.targetTrCode || '').trim().slice(0, 64);
+  const actorUid = input.actorUid.trim();
+  const actorName = (input.actorName.trim() || 'Admin').slice(0, 120);
+  const ref = doc(db, 'planStatuses', planId);
+  const path = `planStatuses/${planId}`;
+  try {
+    const existingSnap = await getDoc(ref);
+    if (!existingSnap.exists()) {
+      await setDoc(ref, {
+        planId,
+        planType: input.planType,
+        trCode,
+        targetTrCode,
+        status: 'Action Planned',
+        approvedByUid: actorUid,
+        approvedByName: actorName,
+        updatedByUid: actorUid,
+        updatedByName: actorName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      return {
+        planId,
+        planType: input.planType,
+        trCode,
+        targetTrCode,
+        status: 'Action Planned',
+        approvedByUid: actorUid,
+        approvedByName: actorName,
+        updatedByUid: actorUid,
+        updatedByName: actorName
+      };
+    }
+    const existingData = existingSnap.data();
+    return {
+      planId,
+      planType: existingData.planType === 'matching' ? 'matching' : 'rightsizing',
+      trCode: String(existingData.trCode || trCode),
+      targetTrCode: String(existingData.targetTrCode || targetTrCode),
+      status: existingData.status === 'In Progress' || existingData.status === 'Completed' ? existingData.status : 'Action Planned',
+      approvedByUid: String(existingData.approvedByUid || actorUid),
+      approvedByName: String(existingData.approvedByName || actorName),
+      updatedByUid: String(existingData.updatedByUid || actorUid),
+      updatedByName: String(existingData.updatedByName || actorName)
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+};
+
+export const updatePlanStatusInFirestore = async (input: {
+  planId: string;
+  status: PlanWorkStatus;
+  actorUid: string;
+  actorName: string;
+}): Promise<void> => {
+  const planId = input.planId.trim().slice(0, 120);
+  const actorUid = input.actorUid.trim();
+  const actorName = (input.actorName.trim() || 'Staff').slice(0, 120);
+  const path = `planStatuses/${planId}`;
+  try {
+    await updateDoc(doc(db, 'planStatuses', planId), {
+      status: input.status,
+      updatedByUid: actorUid,
+      updatedByName: actorName,
+      updatedAt: serverTimestamp()
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+};
+
 export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('ไม่พบ Access Token จากการเข้าสู่ระบบ Google');
+      throw new AuthActionError('ไม่พบ Access Token จากการเข้าสู่ระบบ Google', 'auth/missing-access-token');
     }
 
     cachedAccessToken = credential.accessToken;
     sessionStorage.setItem('g_sheets_access_token', cachedAccessToken);
     return { user: result.user, accessToken: cachedAccessToken };
   } catch (error: any) {
-    console.error('Sign in error:', error);
+    if (error instanceof AuthActionError) {
+      throw error;
+    }
+    const code = error?.code || '';
+    if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      console.warn('Google sign-in warning:', code || error?.message);
+    }
     throw mapFirebaseAuthError(error, 'เข้าสู่ระบบ Google ไม่สำเร็จ');
   } finally {
     isSigningIn = false;
