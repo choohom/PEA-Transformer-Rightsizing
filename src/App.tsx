@@ -2339,12 +2339,47 @@ export default function App() {
 
               <div className="bg-white rounded-xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
                 <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">ประมาณการลดพลังงานสูญเสีย</p>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">ประมาณการลดหน่วยสูญเสีย</p>
                   <h3 className="text-2xl font-bold text-emerald-600 mt-1 tabular-nums">
-                    {(stats.totalEligible * 1240).toLocaleString()} <span className="text-xs font-normal text-slate-500">kWh/ปี</span>
+                    {(() => {
+                      // Average monthly losses (Copper Loss + Core Loss) per rating:
+                      // 50 kVA: 218.41 kWh/mo -> 2,620.92 kWh/yr
+                      // 100 kVA: 313.39 kWh/mo -> 3,760.68 kWh/yr
+                      // 160 kVA: 465.50 kWh/mo -> 5,586.00 kWh/yr
+                      // 250 kVA: 682.20 kWh/mo -> 8,186.40 kWh/yr
+                      const annualLossByKva: Record<number, number> = {
+                        50: 218.41 * 12,
+                        100: 313.39 * 12,
+                        160: 465.50 * 12,
+                        250: 682.20 * 12
+                      };
+
+                      let totalAnnualReduction = 0;
+                      stats.eligibleList.forEach(({ tr, evalRes }) => {
+                        const originalKva = tr.ratedKva;
+                        const recommendedKva = evalRes.recommendedKva || (originalKva === 100 ? 50 : originalKva === 160 ? 100 : 50);
+                        const lossOriginal = annualLossByKva[originalKva] || (originalKva * 32);
+                        const lossNew = annualLossByKva[recommendedKva] || (recommendedKva * 32);
+                        const diff = Math.max(0, lossOriginal - lossNew);
+                        totalAnnualReduction += diff;
+                      });
+
+                      // Fallback if eligibleList is empty or not yet computed
+                      if (totalAnnualReduction <= 0) {
+                        const loss100to50 = (313.39 - 218.41) * 12;
+                        const loss160to100 = (465.50 - 313.39) * 12;
+                        const loss250to160 = (682.20 - 465.50) * 12;
+                        totalAnnualReduction =
+                          stats.target100 * loss100to50 +
+                          stats.target160 * loss160to100 +
+                          stats.target250 * loss250to160;
+                      }
+
+                      return Math.round(totalAnnualReduction).toLocaleString();
+                    })()} <span className="text-xs font-normal text-slate-500">kWh/ปี</span>
                   </h3>
                   <p className="text-xs text-emerald-600 mt-1 font-medium">
-                    ลด No-load loss ประหยัดงบลงทุน
+                    ลดหน่วยสูญเสียรวม (Copper + Core Loss) ทั่ว 34 กฟฟ.
                   </p>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600">
@@ -2433,26 +2468,94 @@ export default function App() {
               <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col justify-between">
                 <div>
                   <h3 className="font-bold text-slate-900 text-base mb-1">สัดส่วนพิกัดหม้อแปลงที่เข้าเกณฑ์</h3>
-                  <p className="text-xs text-slate-500 mb-6">แยกตามขนาดพิกัดเดิมและการจับคู่ลดขนาด</p>
+                  <p className="text-xs text-slate-500 mb-6">แยกตามขนาดพิกัดเดิมและสถานะแผนงาน</p>
 
                   <div className="space-y-4">
-                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                      <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 100 kVA</span>
-                      <h4 className="text-lg font-bold text-slate-900">{stats.target100} <span className="text-xs font-normal text-slate-500">เครื่อง</span></h4>
-                      <p className="text-[11px] text-emerald-600 font-medium">แนะนำลดเป็น: 50 kVA</p>
-                    </div>
+                    {(() => {
+                      // Compute status breakdown per rating among stats.eligibleList
+                      const calcRatingStatusBreakdown = (targetKva: number) => {
+                        let planned = 0;
+                        let inProgress = 0;
+                        let completed = 0;
+                        let pending = 0;
+                        const ratingItems = stats.eligibleList.filter(item => item.tr.ratedKva === targetKva);
+                        ratingItems.forEach(item => {
+                          const planId = `rt_${item.tr.trCode.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                          const status = planStatusesMap[planId]?.status;
+                          if (status === 'Action Planned') planned++;
+                          else if (status === 'In Progress') inProgress++;
+                          else if (status === 'Completed') completed++;
+                          else pending++;
+                        });
+                        const total = ratingItems.length || 1;
+                        return {
+                          total: ratingItems.length,
+                          planned,
+                          inProgress,
+                          completed,
+                          pending,
+                          plannedPct: Math.round((planned / total) * 100),
+                          inProgressPct: Math.round((inProgress / total) * 100),
+                          completedPct: Math.round((completed / total) * 100),
+                          pendingPct: Math.round((pending / total) * 100)
+                        };
+                      };
 
-                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                      <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 160 kVA</span>
-                      <h4 className="text-lg font-bold text-slate-900">{stats.target160} <span className="text-xs font-normal text-slate-500">เครื่อง</span></h4>
-                      <p className="text-[11px] text-emerald-600 font-medium">แนะนำลดเป็น: 100 หรือ 50 kVA</p>
-                    </div>
+                      const b100 = calcRatingStatusBreakdown(100);
+                      const b160 = calcRatingStatusBreakdown(160);
+                      const b250 = calcRatingStatusBreakdown(250);
 
-                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-                      <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 250 kVA</span>
-                      <h4 className="text-lg font-bold text-slate-900">{stats.target250} <span className="text-xs font-normal text-slate-500">เครื่อง</span></h4>
-                      <p className="text-[11px] text-emerald-600 font-medium">แนะนำลดเป็น: 160, 100 หรือ 50 kVA</p>
-                    </div>
+                      const renderStatusMiniChart = (b: ReturnType<typeof calcRatingStatusBreakdown>) => {
+                        if (b.total === 0) return <div className="text-[11px] text-slate-400 mt-1">ไม่มีข้อมูลหม้อแปลง</div>;
+                        return (
+                          <div className="mt-2 space-y-1.5">
+                            <div className="flex h-2 w-full rounded-full overflow-hidden bg-slate-100 gap-0.5">
+                              {b.planned > 0 && <div style={{ width: `${b.plannedPct}%` }} className="bg-indigo-500" title={`อนุมัติแผนแล้ว: ${b.planned}`} />}
+                              {b.inProgress > 0 && <div style={{ width: `${b.inProgressPct}%` }} className="bg-amber-500" title={`อยู่ระหว่างปรับปรุง: ${b.inProgress}`} />}
+                              {b.completed > 0 && <div style={{ width: `${b.completedPct}%` }} className="bg-emerald-500" title={`ปรับปรุงแล้วเสร็จ: ${b.completed}`} />}
+                              {b.pending > 0 && <div style={{ width: `${b.pendingPct}%` }} className="bg-slate-300" title={`รอพิจารณา: ${b.pending}`} />}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 font-medium">
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-indigo-500"></span>อนุมัติแล้ว: {b.planned}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-500"></span>กำลังปรับปรุง: {b.inProgress}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500"></span>เสร็จแล้ว: {b.completed}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-slate-300"></span>รอพิจารณา: {b.pending}</span>
+                            </div>
+                          </div>
+                        );
+                      };
+
+                      return (
+                        <>
+                          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 100 kVA</span>
+                              <h4 className="text-sm font-bold text-slate-900">{stats.target100} เครื่อง</h4>
+                            </div>
+                            <p className="text-[11px] text-emerald-600 font-medium mt-0.5">แนะนำลดเป็น: 50 kVA</p>
+                            {renderStatusMiniChart(b100)}
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 160 kVA</span>
+                              <h4 className="text-sm font-bold text-slate-900">{stats.target160} เครื่อง</h4>
+                            </div>
+                            <p className="text-[11px] text-emerald-600 font-medium mt-0.5">แนะนำลดเป็น: 100 หรือ 50 kVA</p>
+                            {renderStatusMiniChart(b160)}
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-semibold text-slate-500 uppercase">พิกัด 250 kVA</span>
+                              <h4 className="text-sm font-bold text-slate-900">{stats.target250} เครื่อง</h4>
+                            </div>
+                            <p className="text-[11px] text-emerald-600 font-medium mt-0.5">แนะนำลดเป็น: 160, 100 หรือ 50 kVA</p>
+                            {renderStatusMiniChart(b250)}
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
 
