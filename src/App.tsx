@@ -2512,16 +2512,16 @@ export default function App() {
                         return (
                           <div className="mt-2 space-y-1.5">
                             <div className="flex h-2 w-full rounded-full overflow-hidden bg-slate-100 gap-0.5">
-                              {b.planned > 0 && <div style={{ width: `${b.plannedPct}%` }} className="bg-indigo-500" title={`อนุมัติแผนแล้ว: ${b.planned}`} />}
+                              {b.planned > 0 && <div style={{ width: `${b.plannedPct}%` }} className="bg-indigo-600" title={`อนุมัติแผนแล้ว: ${b.planned}`} />}
                               {b.inProgress > 0 && <div style={{ width: `${b.inProgressPct}%` }} className="bg-amber-500" title={`อยู่ระหว่างปรับปรุง: ${b.inProgress}`} />}
-                              {b.completed > 0 && <div style={{ width: `${b.completedPct}%` }} className="bg-emerald-500" title={`ปรับปรุงแล้วเสร็จ: ${b.completed}`} />}
-                              {b.pending > 0 && <div style={{ width: `${b.pendingPct}%` }} className="bg-slate-300" title={`รอพิจารณา: ${b.pending}`} />}
+                              {b.completed > 0 && <div style={{ width: `${b.completedPct}%` }} className="bg-emerald-600" title={`ปรับปรุงแล้วเสร็จ: ${b.completed}`} />}
+                              {b.pending > 0 && <div style={{ width: `${b.pendingPct}%` }} className="bg-amber-200" title={`รอพิจารณา: ${b.pending}`} />}
                             </div>
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 font-medium">
-                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-indigo-500"></span>อนุมัติแล้ว: {b.planned}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-indigo-600"></span>อนุมัติแล้ว: {b.planned}</span>
                               <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-500"></span>กำลังปรับปรุง: {b.inProgress}</span>
-                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500"></span>เสร็จแล้ว: {b.completed}</span>
-                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-slate-300"></span>รอพิจารณา: {b.pending}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-600"></span>เสร็จแล้ว: {b.completed}</span>
+                              <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-200 border border-amber-300"></span>รอพิจารณา: {b.pending}</span>
                             </div>
                           </div>
                         );
