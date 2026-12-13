@@ -2441,8 +2441,29 @@ export default function App() {
                     .sort((a, b) => b[1] - a[1])
                     .slice(0, 10)
                     .map(([office, count], idx) => {
-                      const maxCount = Math.max(...Object.values(stats.officeMap)) || 1;
-                      const pct = Math.round((count / maxCount) * 100);
+                      // Compute status breakdown for this office
+                      let planned = 0;
+                      let inProgress = 0;
+                      let completed = 0;
+                      let pending = 0;
+                      const officeItems = stats.eligibleList.filter(item => item.tr.feaOffice === office);
+                      officeItems.forEach(item => {
+                        const planId = `rt_${item.tr.trCode.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                        const status = planStatusesMap[planId]?.status;
+                        if (status === 'Action Planned') planned++;
+                        else if (status === 'In Progress') inProgress++;
+                        else if (status === 'Completed') completed++;
+                        else pending++;
+                      });
+                      const total = officeItems.length || 1;
+                      const plannedPct = Math.round((planned / total) * 100);
+                      const inProgressPct = Math.round((inProgress / total) * 100);
+                      const completedPct = Math.round((completed / total) * 100);
+                      const pendingPct = Math.round((pending / total) * 100);
+
+                      const maxOfficeCount = Math.max(...Object.values(stats.officeMap)) || 1;
+                      const officeBarPct = Math.round((count / maxOfficeCount) * 100);
+
                       return (
                         <div key={office} className="space-y-1">
                           <div className="flex justify-between text-xs font-medium">
@@ -2452,13 +2473,21 @@ export default function App() {
                               </span>
                               {office}
                             </span>
-                            <span className="font-bold text-slate-900 tabular-nums">{count.toLocaleString()} เครื่อง</span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] text-slate-400 font-normal">
+                                (อนุมัติ: {planned}, ทำ: {inProgress}, เสร็จ: {completed}, รอ: {pending})
+                              </span>
+                              <span className="font-bold text-slate-900 tabular-nums">{count.toLocaleString()} เครื่อง</span>
+                            </div>
                           </div>
-                          <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
-                            <div
-                              className="bg-emerald-600 h-2 rounded-full transition-all duration-500"
-                              style={{ width: `${Math.max(pct, 5)}%` }}
-                            ></div>
+                          <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+                            <div className="h-full flex gap-0.5 rounded-full overflow-hidden transition-all duration-500" style={{ width: `${Math.max(officeBarPct, 5)}%` }}>
+                              {planned > 0 && <div style={{ width: `${plannedPct}%` }} className="bg-indigo-600 h-full" title={`อนุมัติแผนแล้ว: ${planned}`} />}
+                              {inProgress > 0 && <div style={{ width: `${inProgressPct}%` }} className="bg-amber-500 h-full" title={`อยู่ระหว่างปรับปรุง: ${inProgress}`} />}
+                              {completed > 0 && <div style={{ width: `${completedPct}%` }} className="bg-emerald-600 h-full" title={`ปรับปรุงแล้วเสร็จ: ${completed}`} />}
+                              {pending > 0 && <div style={{ width: `${pendingPct}%` }} className="bg-amber-200 h-full" title={`รอพิจารณา: ${pending}`} />}
+                              {officeItems.length === 0 && <div className="w-full bg-slate-200 h-full" />}
+                            </div>
                           </div>
                         </div>
                       );
@@ -2988,7 +3017,7 @@ export default function App() {
         {activeTab === 'pea34' && (
           <div className="space-y-6">
             <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs">
-              <h2 className="text-lg font-bold text-slate-900">สรุปผลการวิเคราะห์จำแนกราย 34 กฟฟ. (การไฟฟ้าส่วนภูมิภาค)</h2>
+              <h2 className="text-lg font-bold text-slate-900">สรุปผลการวิเคราะห์จำแนกราย 34 กฟฟ. (กฟต.3)</h2>
               <p className="text-xs text-slate-500">
                 จัดเรียงลำดับ กฟฟ. ตามจำนวนหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาดจากมากที่สุดไปน้อยที่สุด (เรียงจากซ้ายไปขวา)
               </p>
@@ -3015,6 +3044,41 @@ export default function App() {
                           <span>เข้าเกณฑ์ Rightsizing:</span>
                           <span className="font-bold text-emerald-600">{eligibleOfficeTrs.length.toLocaleString()} เครื่อง</span>
                         </div>
+                        {(() => {
+                          let planned = 0;
+                          let inProgress = 0;
+                          let completed = 0;
+                          let pending = 0;
+                          eligibleOfficeTrs.forEach(item => {
+                            const planId = `rt_${item.trCode.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                            const status = planStatusesMap[planId]?.status;
+                            if (status === 'Action Planned') planned++;
+                            else if (status === 'In Progress') inProgress++;
+                            else if (status === 'Completed') completed++;
+                            else pending++;
+                          });
+                          const total = eligibleOfficeTrs.length || 1;
+                          const plannedPct = Math.round((planned / total) * 100);
+                          const inProgressPct = Math.round((inProgress / total) * 100);
+                          const completedPct = Math.round((completed / total) * 100);
+                          const pendingPct = Math.round((pending / total) * 100);
+
+                          return (
+                            <div className="pt-2 space-y-1">
+                              <div className="flex justify-between text-[11px] text-slate-500 font-medium">
+                                <span>สถานะแผนงาน:</span>
+                                <span>(อนุมัติ: {planned}, ทำ: {inProgress}, เสร็จ: {completed}, รอ: {pending})</span>
+                              </div>
+                              <div className="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden flex gap-0.5">
+                                {planned > 0 && <div style={{ width: `${plannedPct}%` }} className="bg-indigo-600 h-full" title={`อนุมัติแผนแล้ว: ${planned}`} />}
+                                {inProgress > 0 && <div style={{ width: `${inProgressPct}%` }} className="bg-amber-500 h-full" title={`อยู่ระหว่างปรับปรุง: ${inProgress}`} />}
+                                {completed > 0 && <div style={{ width: `${completedPct}%` }} className="bg-emerald-600 h-full" title={`ปรับปรุงแล้วเสร็จ: ${completed}`} />}
+                                {pending > 0 && <div style={{ width: `${pendingPct}%` }} className="bg-amber-200 h-full" title={`รอพิจารณา: ${pending}`} />}
+                                {eligibleOfficeTrs.length === 0 && <div className="w-full bg-slate-200 h-full" />}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
