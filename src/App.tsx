@@ -3371,29 +3371,29 @@ export default function App() {
 
             <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
+                <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-100 text-slate-700 text-xs font-bold tracking-wider border-b border-slate-200">
-                      <th className="py-2.5 px-3 text-center w-12">ที่</th>
-                      <th className="py-2.5 px-3 text-left whitespace-nowrap">สังกัด กฟฟ. / จุดรวมงาน</th>
-                      <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
-                        หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด / Rightsizing)' : '(โหลดปีปัจจุบัน < 30%)'}
+                    <tr className="bg-slate-100 text-slate-700 font-bold tracking-wider border-b border-slate-200">
+                      <th className="py-2 px-1.5 text-center w-10">ที่</th>
+                      <th className="py-2 px-2 text-left whitespace-nowrap">สังกัด / จุดรวมงาน</th>
+                      <th className="py-2 px-2 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
+                        หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด)' : '(<30%)'}
                       </th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
-                        {matchSourceCondition === 'rightsizing' ? 'พิกัดเดิม / แนะนำ (kVA)' : 'พิกัดเดิม / สับเปลี่ยน (kVA)'}
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
+                        {matchSourceCondition === 'rightsizing' ? 'เดิม/แนะนำ' : 'เดิม/สลับ'}
                       </th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">โหลดปัจจุบัน (%)</th>
-                      <th className="py-2.5 px-3 text-left whitespace-nowrap leading-tight bg-rose-50/70 text-rose-900">
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">โหลด (%)</th>
+                      <th className="py-2 px-2 text-left whitespace-nowrap leading-tight bg-rose-50/70 text-rose-900">
                         หม้อแปลงปลายทาง<br />(โหลดเกิน &gt;80%)
                       </th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">พิกัดเดิม (kVA)</th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">โหลดปัจจุบัน (%)</th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap bg-indigo-50/70 text-indigo-900">ระยะห่าง (km)</th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap leading-tight">สถานะ<br />แผนงาน</th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap">จัดการ</th>
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">พิกัดเดิม</th>
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">โหลดใหม่ (%)</th>
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-indigo-50/70 text-indigo-900">ระยะ (km)</th>
+                      <th className="py-2 px-2 text-center whitespace-nowrap leading-tight">สถานะแผนงาน</th>
+                      <th className="py-2 px-2 text-center whitespace-nowrap">จัดการ</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200 text-sm">
+                  <tbody className="divide-y divide-slate-200 text-xs">
                     {paginatedMatches.length === 0 ? (
                       <tr>
                         <td colSpan={11} className="py-8 text-center text-slate-500 text-sm">
