@@ -213,7 +213,7 @@ service cloud.firestore {
         && data.targetTrCode is string
         && data.targetTrCode.size() <= 64
         && data.status is string
-        && data.status in ['Action Planned', 'In Progress', 'Completed']
+        && data.status in ['Pending', 'Action Planned', 'In Progress', 'Completed']
         && data.approvedByUid is string
         && isValidId(data.approvedByUid)
         && data.approvedByName is string

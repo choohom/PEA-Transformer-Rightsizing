@@ -15,12 +15,13 @@ export interface TransformerRecord {
   latitude?: number; // จากชีท คอลัมน์ AH
   longitude?: number; // จากชีท คอลัมน์ AI
   installationDate: string;
-  status: 'Normal' | 'Target Rightsizing' | 'Action Planned' | 'In Progress' | 'Completed';
+  status: 'Normal' | 'Target Rightsizing' | 'Pending' | 'Action Planned' | 'In Progress' | 'Completed';
 }
 
-export type PlanWorkStatus = 'Action Planned' | 'In Progress' | 'Completed';
+export type PlanWorkStatus = 'Pending' | 'Action Planned' | 'In Progress' | 'Completed';
 
 export const PLAN_WORK_STATUS_OPTIONS: ReadonlyArray<{ value: PlanWorkStatus; label: string }> = [
+  { value: 'Pending', label: 'รอพิจารณา' },
   { value: 'Action Planned', label: 'อนุมัติแผนแล้ว' },
   { value: 'In Progress', label: 'อยู่ระหว่างปรับปรุง' },
   { value: 'Completed', label: 'ปรับปรุงแล้วเสร็จ' }

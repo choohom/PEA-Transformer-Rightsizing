@@ -764,7 +764,9 @@ export const fetchAllPlanStatuses = async (): Promise<Record<string, PlanStatusR
       const data = d.data();
       const rawStatus = data.status;
       const validStatus: PlanWorkStatus =
-        rawStatus === 'In Progress' || rawStatus === 'Completed' ? rawStatus : 'Action Planned';
+        rawStatus === 'Pending' || rawStatus === 'Action Planned' || rawStatus === 'In Progress' || rawStatus === 'Completed'
+          ? rawStatus
+          : 'Action Planned';
       const rec: PlanStatusRecord = {
         planId: String(data.planId || d.id),
         planType: data.planType === 'matching' ? 'matching' : 'rightsizing',

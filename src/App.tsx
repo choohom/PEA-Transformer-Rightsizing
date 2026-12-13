@@ -1898,7 +1898,7 @@ export default function App() {
   const getRightsizingPlanStatus = (tr: TransformerRecord): PlanWorkStatus | undefined => {
     const planId = buildRightsizingPlanId(tr.trCode);
     const saved = planStatusesMap[planId];
-    if (saved) return saved.status;
+    if (saved && saved.status && saved.status !== 'Pending') return saved.status;
     if (tr.status === 'Action Planned' || tr.status === 'In Progress' || tr.status === 'Completed') {
       return tr.status;
     }
@@ -1907,7 +1907,9 @@ export default function App() {
 
   const getMatchingPlanStatus = (sourceTrCode: string, targetTrCode: string): PlanWorkStatus | undefined => {
     const planId = buildMatchingPlanId(sourceTrCode, targetTrCode);
-    return planStatusesMap[planId]?.status;
+    const saved = planStatusesMap[planId];
+    if (saved && saved.status && saved.status !== 'Pending') return saved.status;
+    return undefined;
   };
 
   const matchingStatusStringsMap = useMemo(() => {
