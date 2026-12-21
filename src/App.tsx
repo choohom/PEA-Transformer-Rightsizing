@@ -780,8 +780,8 @@ export default function App() {
           eligibleList.push({ tr, evalRes, hub });
         }
       } else {
-        // โหมดโหลดปีปัจจุบัน < 30%: พิจารณาเฉพาะข้อมูลโหลดในปีปัจจุบัน (year3LoadPct) เท่านั้น ไม่ใช้ข้อมูลย้อนหลัง 1-2 ปี
-        if (!isExcludedLocation(tr.location) && !isNaN(tr.year3LoadPct) && tr.year3LoadPct < 30 && tr.ratedKva > 50) {
+        // โหมดโหลดปีปัจจุบัน < 30%: พิจารณาเฉพาะหม้อแปลงเป้าหมายพิกัด 100, 160, และ 250 kVA ที่มีโหลดปีปัจจุบัน < 30%
+        if (!isExcludedLocation(tr.location) && !isNaN(tr.year3LoadPct) && tr.year3LoadPct < 30 && [100, 160, 250].includes(tr.ratedKva)) {
           const currentLoadKva = Number(((tr.year3LoadPct / 100) * tr.ratedKva).toFixed(2));
           eligibleList.push({
             tr,
@@ -791,7 +791,7 @@ export default function App() {
               recommendedKva: null,
               newLoadPct: null,
               currentLoadKva,
-              reason: `โหลดปีปัจจุบัน ${tr.year3LoadPct.toFixed(2)}% (< 30%)`
+              reason: `โหลดปีปัจจุบัน ${tr.year3LoadPct.toFixed(2)}% (< 30%) - พิกัดเป้าหมาย ${tr.ratedKva} kVA`
             },
             hub
           });
