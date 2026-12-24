@@ -23,6 +23,7 @@ export function findMatchingSheetTitles(tabTitles: string[]): {
   baseTitle: string;
   prior1Title?: string;
   prior2Title?: string;
+  trGoodTitle?: string;
 } {
   // 1. Base sheet: ข้อมูลปีปัจจุบัน
   const baseTitle = 
@@ -42,7 +43,12 @@ export function findMatchingSheetTitles(tabTitles: string[]): {
     tabTitles.find(t => /ข้อมูล\s*2\s*ปีก่อน/i.test(t)) ||
     tabTitles.find(t => /2\s*ปีก่อน|2.*year|y2/i.test(t));
 
-  return { baseTitle, prior1Title, prior2Title };
+  // 4. TR Good Condition (Batch R): หม้อแปลงรื้อถอนสภาพดีจากคลังพัสดุ
+  const trGoodTitle =
+    tabTitles.find(t => /tr\s*good\s*condition.*batch\s*r/i.test(t)) ||
+    tabTitles.find(t => /tr.*good|good.*condition|batch.*r|รื้อถอน|สภาพดี|คลังพัสดุ/i.test(t));
+
+  return { baseTitle, prior1Title, prior2Title, trGoodTitle };
 }
 
 /**
@@ -425,3 +431,146 @@ export function parseSheetDataToTransformers(
     officesFound: Array.from(officesSet)
   };
 }
+
+export interface TRGoodConditionRecord {
+  id: string;
+  trCode: string;
+  ratedKva: number | null;
+  phase: string;
+  feaOffice: string;
+  batch: string;
+  ageYears: string;
+  health: string;
+  sortResult: string;
+  warehouseName: string;
+}
+
+/**
+ * Parse rows from "TR Good Condition (Batch R)" sheet into typed records.
+ * Uses flexible Thai/English header detection across the first 5 rows with safe positional fallbacks.
+ */
+export function parseTRGoodConditionRows(rows: string[][]): TRGoodConditionRecord[] {
+  if (!rows || rows.length < 2) return [];
+
+  // Locate header row among the first 5 rows
+  let headerRowIdx = 0;
+  let bestScore = -1;
+  const headerKeywords = [
+    /pea.*หม้อแปลง|รหัส.*หม้อแปลง|หม้อแปลง|tr\s*code|pea\s*no/i,
+    /พิกัด|kva|ขนาด/i,
+    /เฟส|phase/i,
+    /กฟฟ|การไฟฟ้า|office/i,
+    /batch|แบทช์|ชุด/i,
+    /อายุ|age/i,
+    /health|สุขภาพ|สภาพ|hi\b/i,
+    /คัดแยก|ผลการ|result|grade/i,
+    /คลัง|warehouse|store|depot/i
+  ];
+
+  for (let r = 0; r < Math.min(5, rows.length); r++) {
+    const row = rows[r] || [];
+    let score = 0;
+    for (const cell of row) {
+      const text = String(cell || '').trim();
+      if (!text) continue;
+      if (headerKeywords.some(re => re.test(text))) {
+        score++;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      headerRowIdx = r;
+    }
+  }
+
+  const header = (rows[headerRowIdx] || []).map(c => String(c || '').replace(/\s+/g, ' ').trim());
+
+  const findCol = (patterns: RegExp[], exclude: Set<number>): number => {
+    for (const pattern of patterns) {
+      const idx = header.findIndex((h, i) => !exclude.has(i) && h && pattern.test(h));
+      if (idx !== -1) {
+        exclude.add(idx);
+        return idx;
+      }
+    }
+    return -1;
+  };
+
+  const used = new Set<number>();
+  let colCode = findCol([/pea\s*หม้อแปลง/i, /รหัส.*หม้อแปลง|หมายเลข.*หม้อแปลง/i, /หม้อแปลง|tr.*code|pea\s*no/i], used);
+  let colKva = findCol([/พิกัด\s*\(?kva\)?/i, /พิกัด|kva|ขนาด/i], used);
+  let colPhase = findCol([/เฟส|phase/i], used);
+  let colOffice = findCol([/^กฟฟ\.?$/i, /กฟฟ\.?|การไฟฟ้า|สังกัด|office/i], used);
+  let colBatch = findCol([/^batch$/i, /batch|แบทช์|ชุด|รุ่น/i], used);
+  let colAge = findCol([/อายุ\s*,?\s*\(?ปี\)?/i, /^อายุ$/i, /อายุ|age/i], used);
+  let colAgeUnitFallback = -1;
+  if (colAge !== -1 && header[colAge + 1] && /^\(?ปี\)?$/i.test(header[colAge + 1]) && !used.has(colAge + 1)) {
+    colAgeUnitFallback = colAge + 1;
+    used.add(colAgeUnitFallback);
+  }
+  let colHealth = findCol([/^health$/i, /health|สุขภาพ|สภาพ|\bhi\b/i], used);
+  let colResult = findCol([/ผลการคัดแยก/i, /คัดแยก|ผลตรวจ|result|status|grade/i], used);
+  let colWarehouse = findCol([/ชื่อคลังพัสดุ/i, /คลังพัสดุ|คลัง|warehouse|store|depot/i], used);
+
+  // Check if there is a leading index column (ลำดับ / ที่ / No.)
+  const hasLeadingIndex = header.length > 0 && /^(ลำดับ|ที่|no\.?|#|index)$/i.test(header[0]);
+  const baseOffset = hasLeadingIndex ? 1 : 0;
+
+  if (colCode === -1 && header.length > baseOffset) colCode = baseOffset;
+  if (colKva === -1 && header.length > baseOffset + 1 && !used.has(baseOffset + 1)) colKva = baseOffset + 1;
+  if (colPhase === -1 && header.length > baseOffset + 2 && !used.has(baseOffset + 2)) colPhase = baseOffset + 2;
+  if (colOffice === -1 && header.length > baseOffset + 3 && !used.has(baseOffset + 3)) colOffice = baseOffset + 3;
+  if (colBatch === -1 && header.length > baseOffset + 4 && !used.has(baseOffset + 4)) colBatch = baseOffset + 4;
+  if (colAge === -1 && header.length > baseOffset + 5 && !used.has(baseOffset + 5)) colAge = baseOffset + 5;
+  if (colHealth === -1 && header.length > baseOffset + 6 && !used.has(baseOffset + 6)) colHealth = baseOffset + 6;
+  if (colResult === -1 && header.length > baseOffset + 7 && !used.has(baseOffset + 7)) colResult = baseOffset + 7;
+  if (colWarehouse === -1 && header.length > baseOffset + 8 && !used.has(baseOffset + 8)) colWarehouse = baseOffset + 8;
+
+  const getCell = (row: string[], idx: number): string => {
+    if (idx < 0 || idx >= row.length || row[idx] === undefined || row[idx] === null) return '';
+    return String(row[idx]).replace(/^"|"$/g, '').trim();
+  };
+
+  const results: TRGoodConditionRecord[] = [];
+  for (let i = headerRowIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.length === 0) continue;
+
+    const rawCode = getCell(row, colCode);
+    const nonEmptyCount = row.filter(c => String(c || '').trim() !== '').length;
+    if (nonEmptyCount === 0) continue;
+    if (!rawCode) continue;
+    if (/^(pea\s*หม้อแปลง|ลำดับ|หัวข้อ|รวม|total|ที่)$/i.test(rawCode)) continue;
+
+    const trCode = formatPeaTransformerCode(rawCode);
+    const rawKva = getCell(row, colKva).replace(/[^0-9.]/g, '');
+    const parsedKva = rawKva ? Number(rawKva) : NaN;
+    const ratedKva = !isNaN(parsedKva) && parsedKva > 0 ? parsedKva : null;
+
+    const phase = getCell(row, colPhase) || '-';
+    const feaOffice = getCell(row, colOffice) || '-';
+    const batch = getCell(row, colBatch) || '-';
+    const primaryAge = getCell(row, colAge);
+    const secondaryAge = colAgeUnitFallback !== -1 ? getCell(row, colAgeUnitFallback) : '';
+    const ageYears = primaryAge || secondaryAge || '-';
+    const health = getCell(row, colHealth) || '-';
+    const sortResult = getCell(row, colResult) || '-';
+    const warehouseName = getCell(row, colWarehouse) || '-';
+
+    results.push({
+      id: `tr_good_${i}_${trCode}`,
+      trCode,
+      ratedKva,
+      phase,
+      feaOffice,
+      batch,
+      ageYears,
+      health,
+      sortResult,
+      warehouseName
+    });
+  }
+
+  return results;
+}
+

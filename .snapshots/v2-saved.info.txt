@@ -1,24 +1,7 @@
-Snapshot Name: v2-saved
-Saved At: 2026-12-12T01:50 (UTC-8)
-Archive File: .snapshots/v2-saved.tar.gz
-
-Included Rules & Features in this Version:
-1. All features from v1-saved plus:
-2. Rightsizing & Data Parsing Fixes:
-   - Tab renamed to "หม้อแปลงเข้าเกณฑ์ลดขนาด" with clickable PEA transformer codes jumping to Map View.
-   - Missing 1-year / 2-year historical load records resolve to null (displayed as '-') instead of reading phase currents (Ia, Ib) or synthetic fallbacks.
-   - Preserves genuine 0% current-year load values.
-3. TR Matching Enhancements:
-   - Two-tier optimal min-cost max-cardinality bipartite matching:
-     - Priority 1: Maximizes pairs within the same กฟฟ. (34 offices) first.
-     - Priority 2: Pairs remaining transformers within the same กฟฟ.13 จุดรวมงาน (Column AJ).
-   - Two source condition modes:
-     - Rightsizing eligible transformers
-     - Current year load < 30% transformers (evaluated strictly on current-year load only)
-   - Both source and target post-swap new load % must be strictly < 50%.
-   - Sorted by target overloaded current-year load (%) descending (highest overloaded first).
-   - Clean TR Matching table (removed 3-phase currents from target column, updated labels/filters, click either code to view both matched transformers on the map without connecting line).
-4. Excel export updated to dynamically match active TR Matching mode.
-
-Restore Command (from /app/applet):
-tar -xzf .snapshots/v2-saved.tar.gz
+Saved version v2-saved.tar.gz at 2026-12-24T00:49:03-08:00
+Includes:
+- PEA Transformer Rightsizing System with Admin RBAC (กิตติ ชูหอม, อนุพงศ์ ตรังคนิเวศ, ซุลกอรนัย ฮูลู)
+- TR Matching engine (กฟฟ. เดียวกัน & กฟฟ.13 จุดรวมงาน, โหลดใหม่ 30-50% / ไม่เกิน 50%)
+- Plan work statuses (รอพิจารณา, อนุมัติแผนแล้ว, อยู่ระหว่างปรับปรุง, ปรับปรุงแล้วเสร็จ) with Firestore persistence
+- Estimated loss reduction (ประมาณการลดหน่วยสูญเสีย) based on Copper + Core Loss averages
+- Support for TR Good Condition (Batch R) warehouse good condition transformers

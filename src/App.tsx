@@ -32,7 +32,8 @@ import {
   AlertCircle,
   Settings,
   Save,
-  Pencil
+  Pencil,
+  PackageCheck
 } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -40,7 +41,7 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&ur
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { TransformerRecord, PEA_OFFICES, USER_AFFILIATION_OFFICES, PlanWorkStatus, PLAN_WORK_STATUS_OPTIONS, getPlanWorkStatusLabel, generateInitialTransformers, evaluateTransformerRightsizing, formatPeaTransformerCode, getHub13ForOffice, isExcludedLocation, parsePhaseCurrent, hasAllThreePhaseCurrents } from './data/mockTransformers';
-import { exportTransformersToExcel, exportTRMatchingToExcel } from './utils/exportExcel';
+import { exportTransformersToExcel, exportTRMatchingToExcel, exportTRGoodConditionToExcel } from './utils/exportExcel';
 import { parseCsvRows } from './utils/csvParser';
 import { 
   subscribeAuthState,
@@ -72,6 +73,8 @@ import {
   fetchSheetValues, 
   parseSheetDataToTransformers, 
   findMatchingSheetTitles,
+  parseTRGoodConditionRows,
+  TRGoodConditionRecord,
   SpreadsheetInfo 
 } from './services/googleSheets';
 import type { User } from 'firebase/auth';
@@ -423,7 +426,7 @@ function MapLibreContainer({
 export default function App() {
   const [transformers, setTransformers] = useState<TransformerRecord[]>([]);
   const [peaOffices, setPeaOffices] = useState<string[]>(PEA_OFFICES);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'database' | 'target' | 'pea34' | 'alerts' | 'trmatching' | 'map'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'database' | 'target' | 'pea34' | 'alerts' | 'trmatching' | 'map' | 'goodCondition'>('dashboard');
 
   const [selectedOffice, setSelectedOffice] = useState<string>('all');
   const [selectedRating, setSelectedRating] = useState<string>('all');
@@ -442,6 +445,20 @@ export default function App() {
   const [selectedBaseTab, setSelectedBaseTab] = useState<string>('ข้อมูลปีปัจจุบัน');
   const [selectedPrior1Tab, setSelectedPrior1Tab] = useState<string>('ข้อมูล 1 ปีก่อน');
   const [selectedPrior2Tab, setSelectedPrior2Tab] = useState<string>('ข้อมูล 2 ปีก่อน');
+  const [selectedTrGoodTab, setSelectedTrGoodTab] = useState<string>('TR Good Condition (Batch R)');
+
+  // TR Good Condition (Batch R) state
+  const [trGoodConditionList, setTrGoodConditionList] = useState<TRGoodConditionRecord[]>([]);
+  const [goodConditionStatus, setGoodConditionStatus] = useState<string>('ยังไม่ได้ซิงค์ข้อมูลชีท "TR Good Condition (Batch R)"');
+  const [goodSearchQuery, setGoodSearchQuery] = useState<string>('');
+  const [goodOfficeFilter, setGoodOfficeFilter] = useState<string>('all');
+  const [goodRatingFilter, setGoodRatingFilter] = useState<string>('all');
+  const [goodPhaseFilter, setGoodPhaseFilter] = useState<string>('all');
+  const [goodBatchFilter, setGoodBatchFilter] = useState<string>('all');
+  const [goodResultFilter, setGoodResultFilter] = useState<string>('all');
+  const [goodWarehouseFilter, setGoodWarehouseFilter] = useState<string>('all');
+  const [goodPage, setGoodPage] = useState<number>(1);
+  const GOOD_ITEMS_PER_PAGE = 20;
 
   // Auth & Google Workspace OAuth State
   const [authReady, setAuthReady] = useState<boolean>(false);
@@ -740,67 +757,123 @@ export default function App() {
     return stats.eligibleList.slice(start, start + ALERT_ITEMS_PER_PAGE);
   }, [stats.eligibleList, alertPage]);
 
-  // States for TR Matching source condition & tier view filter
-  const [matchSourceCondition, setMatchSourceCondition] = useState<'rightsizing' | 'currentUnder30'>('rightsizing');
-  const [matchTierFilter, setMatchTierFilter] = useState<'all' | 'office34' | 'hub13'>('all');
+  // States for TR Matching source type filter (Priority 1: Rightsizing, Priority 2: TR Good Condition Batch R)
+  const [matchSourceCondition, setMatchSourceCondition] = useState<'all' | 'rightsizing' | 'goodCondition'>('all');
 
   // Helper function to verify if new load percentage falls within 30% - 50% (inclusive)
   const isInMatchLoadRange = (loadPct: number): boolean => {
     return loadPct >= 30 && loadPct <= 50;
   };
 
-  // Compute TR Matching pairs (Two-Tier, No Duplicates):
-  // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน
-  // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือไปจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน (คอลัมน์ AJ)
-  // โดยหม้อแปลงต้นทางและปลายทางต้องไม่ซ้ำกัน
+  // Normalize PEA office name for matching between transformer sheet & TR Good Condition sheet
+  const normalizeOfficeKey = (name: string): string =>
+    (name || '')
+      .replace(/\s+/g, '')
+      .replace(/^(กฟจ\.?|กฟส\.?|กฟย\.?|กฟอ\.?|กฟฟ\.?)/, '')
+      .trim()
+      .toLowerCase();
+
+  // Compute TR Matching pairs (Strictly within the SAME กฟฟ. only — NO hub13 cross-office matching, NO duplicates):
+  // Priority 1 (อันดับแรก): จับคู่หม้อแปลงโหลดเกิน (>80%) กับ หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกัน
+  // Priority 2 (อันดับรอง): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกัน
   const computeTrMatches = (
     allTransformers: TransformerRecord[],
-    mode: 'rightsizing' | 'currentUnder30'
+    goodConditionRecords: TRGoodConditionRecord[] = []
   ) => {
+    type TrMatchGoodMeta = {
+      batch: string;
+      ageYears: string;
+      health: string;
+      sortResult: string;
+      warehouseName: string;
+      phase: string;
+    };
+
     const matches: {
       office: string;
       hubOffice: string;
       matchTier: 'office34' | 'hub13';
+      sourceType: 'rightsizing' | 'goodCondition';
       sourceTr: TransformerRecord;
       sourceEval: any;
       targetTr: TransformerRecord;
       targetNewLoadPct: number;
       distanceKm: number | null;
+      goodMeta?: TrMatchGoodMeta;
     }[] = [];
 
-    const eligibleList: { tr: TransformerRecord; evalRes: any; hub: string }[] = [];
+    const rightsizingSources: { tr: TransformerRecord; evalRes: any; hub: string }[] = [];
+    const goodConditionSources: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta: TrMatchGoodMeta }[] = [];
     const overloadedList: { tr: TransformerRecord; hub: string }[] = [];
+
+    // Build canonical office map from main transformer dataset for robust matching with Batch R sheet
+    const officeKeyToCanonical = new Map<string, string>();
+    allTransformers.forEach(tr => {
+      const key = normalizeOfficeKey(tr.feaOffice);
+      if (key && !officeKeyToCanonical.has(key)) {
+        officeKeyToCanonical.set(key, tr.feaOffice);
+      }
+    });
 
     allTransformers.forEach(tr => {
       const hub = tr.hubOffice?.trim() || getHub13ForOffice(tr.feaOffice);
 
-      if (mode === 'rightsizing') {
-        const evalRes = evaluateTransformerRightsizing(tr);
-        if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
-          eligibleList.push({ tr, evalRes, hub });
-        }
-      } else {
-        // โหมดโหลดปีปัจจุบัน < 30%: พิจารณาเฉพาะหม้อแปลงเป้าหมายพิกัด 100, 160, และ 250 kVA ที่มีโหลดปีปัจจุบัน < 30%
-        if (!isExcludedLocation(tr.location) && !isNaN(tr.year3LoadPct) && tr.year3LoadPct < 30 && [100, 160, 250].includes(tr.ratedKva)) {
-          const currentLoadKva = Number(((tr.year3LoadPct / 100) * tr.ratedKva).toFixed(2));
-          eligibleList.push({
-            tr,
-            evalRes: {
-              isEligible: true,
-              currentKva: tr.ratedKva,
-              recommendedKva: null,
-              newLoadPct: null,
-              currentLoadKva,
-              reason: `โหลดปีปัจจุบัน ${tr.year3LoadPct.toFixed(2)}% (< 30%) - พิกัดเป้าหมาย ${tr.ratedKva} kVA`
-            },
-            hub
-          });
-        }
+      const evalRes = evaluateTransformerRightsizing(tr);
+      if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
+        rightsizingSources.push({ tr, evalRes, hub });
       }
 
       if (!isNaN(tr.year3LoadPct) && tr.year3LoadPct > 80 && tr.ratedKva >= 50 && hasAllThreePhaseCurrents(tr)) {
         overloadedList.push({ tr, hub });
       }
+    });
+
+    goodConditionRecords.forEach(rec => {
+      if (rec.ratedKva === null || rec.ratedKva <= 0) return;
+      // Skip explicitly single-phase units because overloaded targets are 3-phase (>= 50 kVA)
+      const phaseStr = (rec.phase || '').trim().toLowerCase();
+      if (phaseStr && phaseStr !== '-' && (/^1\b|^1p|1\s*เฟส|single/.test(phaseStr))) {
+        return;
+      }
+      const officeKey = normalizeOfficeKey(rec.feaOffice);
+      if (!officeKey) return;
+      const canonicalOffice = officeKeyToCanonical.get(officeKey) || rec.feaOffice.trim();
+      const hub = getHub13ForOffice(canonicalOffice);
+      const warehouseTr: TransformerRecord = {
+        id: rec.id,
+        trCode: rec.trCode,
+        feaOffice: canonicalOffice,
+        hubOffice: hub,
+        feeder: rec.warehouseName && rec.warehouseName !== '-' ? rec.warehouseName : 'คลังพัสดุ',
+        ratedKva: rec.ratedKva,
+        year1LoadPct: null,
+        year2LoadPct: null,
+        year3LoadPct: 0,
+        location: rec.warehouseName && rec.warehouseName !== '-' ? rec.warehouseName : 'คลังพัสดุ (Batch R)',
+        installationDate: '-',
+        status: 'Normal',
+        isGoodConditionWarehouse: true
+      };
+      goodConditionSources.push({
+        tr: warehouseTr,
+        evalRes: {
+          isEligible: true,
+          currentKva: rec.ratedKva,
+          recommendedKva: rec.ratedKva,
+          newLoadPct: null,
+          currentLoadKva: 0,
+          reason: `หม้อแปลงสภาพดีจากคลังพัสดุ (TR Good Condition - Batch R)`
+        },
+        hub,
+        goodMeta: {
+          batch: rec.batch,
+          ageYears: rec.ageYears,
+          health: rec.health,
+          sortResult: rec.sortResult,
+          warehouseName: rec.warehouseName,
+          phase: rec.phase
+        }
+      });
     });
 
     // Haversine formula to calculate distance in km between two lat/lng points
@@ -926,7 +999,7 @@ export default function App() {
       return result;
     };
 
-    const getMatchEdgeCost = (
+    const getRightsizingEdgeCost = (
       sourceItem: { tr: TransformerRecord; evalRes: any; hub: string },
       targetItem: { tr: TransformerRecord; hub: string }
     ): number | null => {
@@ -935,18 +1008,8 @@ export default function App() {
       const t = targetItem.tr;
 
       if (t.id === sourceTr.id) return null;
-      if (mode === 'rightsizing' && !sourceEval.recommendedKva) return null;
-
-      const sourceActualKva = (sourceTr.year3LoadPct / 100) * sourceTr.ratedKva;
-
-      if (mode === 'rightsizing') {
-        if (t.ratedKva !== sourceEval.recommendedKva) return null;
-      } else {
-        if (t.ratedKva >= sourceTr.ratedKva) return null;
-        const newSourceLoadPct = Number(((sourceActualKva / t.ratedKva) * 100).toFixed(2));
-        if (!isInMatchLoadRange(newSourceLoadPct)) return null;
-      }
-
+      if (!sourceEval.recommendedKva) return null;
+      if (t.ratedKva !== sourceEval.recommendedKva) return null;
       const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
       const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
       if (!isInMatchLoadRange(newTargetLoadPct)) return null;
@@ -961,90 +1024,97 @@ export default function App() {
       return baseCost - t.year3LoadPct * 0.00001; // Closest distance first, higher overloaded % tie-breaker
     };
 
+    const getGoodConditionEdgeCost = (
+      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta: TrMatchGoodMeta },
+      targetItem: { tr: TransformerRecord; hub: string }
+    ): number | null => {
+      const sourceTr = sourceItem.tr;
+      const t = targetItem.tr;
+
+      if (t.id === sourceTr.id) return null;
+      // TR Good Condition (Batch R): ต้องมีพิกัดใหญ่กว่าหม้อแปลงเดิม และเมื่อนำไปติดตั้งแล้ว % โหลดใหม่ต้องอยู่ในช่วง 30 - 50%
+      if (sourceTr.ratedKva <= t.ratedKva) return null;
+      const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
+      const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
+      if (!isInMatchLoadRange(newTargetLoadPct)) return null;
+
+      // เลือกขนาดพิกัดที่เหมาะสมที่สุด (ไม่ใหญ่เกินจำเป็น) และให้ความสำคัญกับเครื่องที่โหลดเกินสูงก่อน
+      return sourceTr.ratedKva * 10 - t.year3LoadPct * 0.1;
+    };
+
     const buildMatchRecord = (
-      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string },
+      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta?: TrMatchGoodMeta },
       targetItem: { tr: TransformerRecord; hub: string },
-      tier: 'office34' | 'hub13'
+      sourceType: 'rightsizing' | 'goodCondition'
     ) => {
       const sourceTr = sourceItem.tr;
       const sourceEval = sourceItem.evalRes;
       const matchedTarget = targetItem.tr;
 
-      const sourceActualKva = (sourceTr.year3LoadPct / 100) * sourceTr.ratedKva;
       const targetActualKva = (matchedTarget.year3LoadPct / 100) * matchedTarget.ratedKva;
       const targetNewLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-      const distanceKm = calculateDistanceKm(
-        (sourceTr as any).latitude,
-        (sourceTr as any).longitude,
-        (matchedTarget as any).latitude,
-        (matchedTarget as any).longitude
-      );
-
-      const resolvedSourceEval =
-        mode === 'rightsizing'
-          ? sourceEval
-          : {
-              ...sourceEval,
-              recommendedKva: matchedTarget.ratedKva,
-              newLoadPct: Number(((sourceActualKva / matchedTarget.ratedKva) * 100).toFixed(2))
-            };
+      const distanceKm = sourceType === 'goodCondition'
+        ? null
+        : calculateDistanceKm(
+            (sourceTr as any).latitude,
+            (sourceTr as any).longitude,
+            (matchedTarget as any).latitude,
+            (matchedTarget as any).longitude
+          );
 
       return {
-        office: sourceTr.feaOffice,
-        hubOffice: sourceItem.hub,
-        matchTier: tier,
+        office: matchedTarget.feaOffice,
+        hubOffice: targetItem.hub || sourceItem.hub,
+        matchTier: 'office34' as const,
+        sourceType,
         sourceTr,
-        sourceEval: resolvedSourceEval,
+        sourceEval,
         targetTr: matchedTarget,
         targetNewLoadPct,
-        distanceKm
+        distanceKm,
+        goodMeta: sourceItem.goodMeta
       };
     };
 
-    const usedSourceIds = new Set<string>();
     const usedTargetIds = new Set<string>();
+    const allDistinctOffices = Array.from(new Set(overloadedList.map(t => t.tr.feaOffice)));
 
-    // Pass 1 (อันดับแรก): จับคู่ภายใน กฟฟ. เดียวกัน (34 กฟฟ.) ก่อน (เพิ่มจำนวนคู่ภายใน กฟฟ. สูงสุดและระยะใกล้ที่สุด)
-    const distinctOffices = Array.from(new Set(eligibleList.map(e => e.tr.feaOffice)));
-    const tier1Matches: typeof matches = [];
-    distinctOffices.forEach(officeName => {
-      const officeSources = eligibleList.filter(e => e.tr.feaOffice === officeName);
+    // Priority 1 (อันดับแรก): จับคู่หม้อแปลงโหลดเกิน (>80%) กับ หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกันเท่านั้น
+    const rightsizingPassMatches: typeof matches = [];
+    allDistinctOffices.forEach(officeName => {
+      const officeSources = rightsizingSources.filter(e => e.tr.feaOffice === officeName);
       const officeTargets = overloadedList.filter(t => t.tr.feaOffice === officeName);
-      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getMatchEdgeCost);
+      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getRightsizingEdgeCost);
       pairs.forEach(([si, ti]) => {
         const sItem = officeSources[si];
         const tItem = officeTargets[ti];
-        usedSourceIds.add(sItem.tr.id);
         usedTargetIds.add(tItem.tr.id);
-        tier1Matches.push(buildMatchRecord(sItem, tItem, 'office34'));
+        rightsizingPassMatches.push(buildMatchRecord(sItem, tItem, 'rightsizing'));
       });
     });
 
-    // Pass 2 (อันดับรอง): นำหม้อแปลงที่เหลือจาก Pass 1 มาจับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน
-    const remainingSources = eligibleList.filter(e => !usedSourceIds.has(e.tr.id));
-    const distinctHubs = Array.from(new Set(remainingSources.map(e => e.hub)));
-    const tier2Matches: typeof matches = [];
-    distinctHubs.forEach(hubName => {
-      const hubSources = remainingSources.filter(e => e.hub === hubName && !usedSourceIds.has(e.tr.id));
-      const hubTargets = overloadedList.filter(t => t.hub === hubName && !usedTargetIds.has(t.tr.id));
-      const pairs = solveMinCostMaxMatching(hubSources, hubTargets, getMatchEdgeCost);
+    // Priority 2 (อันดับรอง): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกันเท่านั้น
+    const goodConditionPassMatches: typeof matches = [];
+    allDistinctOffices.forEach(officeName => {
+      const officeSources = goodConditionSources.filter(e => e.tr.feaOffice === officeName);
+      const officeTargets = overloadedList.filter(t => t.tr.feaOffice === officeName && !usedTargetIds.has(t.tr.id));
+      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getGoodConditionEdgeCost);
       pairs.forEach(([si, ti]) => {
-        const sItem = hubSources[si];
-        const tItem = hubTargets[ti];
-        usedSourceIds.add(sItem.tr.id);
+        const sItem = officeSources[si];
+        const tItem = officeTargets[ti];
         usedTargetIds.add(tItem.tr.id);
-        tier2Matches.push(buildMatchRecord(sItem, tItem, 'hub13'));
+        goodConditionPassMatches.push(buildMatchRecord(sItem, tItem, 'goodCondition'));
       });
     });
 
-    matches.push(...tier1Matches, ...tier2Matches);
-    // จัดเรียงผลลัพธ์ในหน้า TR Matching โดยให้หม้อแปลงปลายทาง (โหลดเกิน >80%) ที่มี % โหลดปัจจุบันมากสุดขึ้นก่อน
+    matches.push(...rightsizingPassMatches, ...goodConditionPassMatches);
+    // จัดเรียงผลลัพธ์: ให้หม้อแปลงปลายทาง (โหลดเกิน >80%) ที่มี % โหลดปัจจุบันมากสุดขึ้นก่อน และให้อันดับแรก (Rightsizing) มาก่อนเมื่อเท่ากัน
     matches.sort((a, b) => {
       if (b.targetTr.year3LoadPct !== a.targetTr.year3LoadPct) {
         return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct;
       }
-      if (a.matchTier !== b.matchTier) {
-        return a.matchTier === 'office34' ? -1 : 1;
+      if (a.sourceType !== b.sourceType) {
+        return a.sourceType === 'rightsizing' ? -1 : 1;
       }
       return (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity);
     });
@@ -1052,9 +1122,18 @@ export default function App() {
     return matches;
   };
 
-  const rightsizingMatches = useMemo(() => computeTrMatches(transformers, 'rightsizing'), [transformers]);
-  const currentUnder30Matches = useMemo(() => computeTrMatches(transformers, 'currentUnder30'), [transformers]);
-  const trMatches = matchSourceCondition === 'rightsizing' ? rightsizingMatches : currentUnder30Matches;
+  const trMatches = useMemo(
+    () => computeTrMatches(transformers, trGoodConditionList),
+    [transformers, trGoodConditionList]
+  );
+  const rightsizingMatches = useMemo(
+    () => trMatches.filter(m => m.sourceType === 'rightsizing'),
+    [trMatches]
+  );
+  const goodConditionMatches = useMemo(
+    () => trMatches.filter(m => m.sourceType === 'goodCondition'),
+    [trMatches]
+  );
 
   // Breakdown of TR matches by rating (for Dashboard Rightsizing summary)
   const matchStatsByRating = useMemo(() => {
@@ -1106,13 +1185,13 @@ export default function App() {
   const [matchPage, setMatchPage] = useState<number>(1);
   const MATCH_ITEMS_PER_PAGE = 20;
 
-  // Matches filtered by Condition 1 (Source Condition) & Condition 2 (Tier Priority)
+  // Matches filtered by selected priority/source type
   const trMatchesByConditionAndTier = useMemo(() => {
-    if (matchTierFilter === 'all') return trMatches;
-    return trMatches.filter(m => m.matchTier === matchTierFilter);
-  }, [trMatches, matchTierFilter]);
+    if (matchSourceCondition === 'all') return trMatches;
+    return trMatches.filter(m => m.sourceType === matchSourceCondition);
+  }, [trMatches, matchSourceCondition]);
 
-  // กฟฟ.13 จุดรวมงาน options available under selected Condition 1 & 2
+  // กฟฟ.13 จุดรวมงาน options available under selected condition
   const matchHubOptions = useMemo(() => {
     const hubSet = new Set<string>();
     trMatchesByConditionAndTier.forEach(({ hubOffice }) => {
@@ -1122,7 +1201,7 @@ export default function App() {
     return Array.from(hubSet).sort((a, b) => a.localeCompare(b, 'th'));
   }, [trMatchesByConditionAndTier]);
 
-  // สังกัด กฟฟ. (34 กฟฟ.) options available under selected Condition 1 & 2 (and Hub if selected)
+  // สังกัด กฟฟ. (34 กฟฟ.) options available under selected condition (and Hub if selected)
   const matchOfficeOptions = useMemo(() => {
     const officeSet = new Set<string>();
     trMatchesByConditionAndTier.forEach(({ hubOffice, sourceTr, targetTr }) => {
@@ -1137,7 +1216,7 @@ export default function App() {
     return [...knownInOrder, ...extraOffices];
   }, [trMatchesByConditionAndTier, matchHub, peaOffices]);
 
-  // พิกัดหม้อแปลงต้นทาง options available under selected Condition 1 & 2 (and Hub / Office if selected)
+  // พิกัดหม้อแปลงต้นทาง options available under selected condition (and Hub / Office if selected)
   const matchSourceRatingOptions = useMemo(() => {
     const ratingSet = new Set<number>();
     trMatchesByConditionAndTier.forEach(({ hubOffice, sourceTr, targetTr }) => {
@@ -1150,7 +1229,7 @@ export default function App() {
     return Array.from(ratingSet).sort((a, b) => a - b);
   }, [trMatchesByConditionAndTier, matchHub, matchOffice]);
 
-  // Reset stale dropdown selections when Condition 1, Condition 2, or parent filter changes
+  // Reset stale dropdown selections when source condition or parent filter changes
   useEffect(() => {
     if (matchHub !== 'all' && !matchHubOptions.includes(matchHub)) {
       setMatchHub('all');
@@ -1170,8 +1249,7 @@ export default function App() {
   }, [matchRating, matchSourceRatingOptions]);
 
   const filteredMatches = useMemo(() => {
-    return trMatches.filter(({ office, hubOffice, matchTier, sourceTr, targetTr }) => {
-      if (matchTierFilter !== 'all' && matchTier !== matchTierFilter) return false;
+    return trMatchesByConditionAndTier.filter(({ office, hubOffice, sourceTr, targetTr }) => {
       if (matchHub !== 'all' && hubOffice !== matchHub) return false;
       if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return false;
       if (matchRating !== 'all') {
@@ -1188,17 +1266,7 @@ export default function App() {
       }
       return true;
     });
-  }, [trMatches, matchTierFilter, matchHub, matchOffice, matchRating, matchSearchQuery]);
-
-  const matchTierCounts = useMemo(() => {
-    let office34 = 0;
-    let hub13 = 0;
-    trMatches.forEach(m => {
-      if (m.matchTier === 'office34') office34++;
-      else hub13++;
-    });
-    return { office34, hub13, total: trMatches.length };
-  }, [trMatches]);
+  }, [trMatchesByConditionAndTier, matchHub, matchOffice, matchRating, matchSearchQuery]);
 
   const totalMatchPages = Math.ceil(filteredMatches.length / MATCH_ITEMS_PER_PAGE) || 1;
   const paginatedMatches = useMemo(() => {
@@ -1208,17 +1276,129 @@ export default function App() {
 
   useEffect(() => {
     setMatchPage(1);
-  }, [matchSourceCondition, matchSearchQuery, matchTierFilter, matchHub, matchOffice, matchRating]);
+  }, [matchSourceCondition, matchSearchQuery, matchHub, matchOffice, matchRating]);
 
   useEffect(() => {
     setDbPage(1);
   }, [selectedOffice, selectedRating, searchQuery, filterEligibleOnly]);
 
   // States for Multi-sheet import
-  const [importTab, setImportTab] = useState<'current' | 'year1' | 'year2' | 'all'>('current');
+  const [importTab, setImportTab] = useState<'current' | 'year1' | 'year2' | 'all' | 'goodCondition'>('current');
   const [currentYearInput, setCurrentYearInput] = useState<string>('');
   const [year1Input, setYear1Input] = useState<string>('');
   const [year2Input, setYear2Input] = useState<string>('');
+  const [goodConditionInput, setGoodConditionInput] = useState<string>('');
+
+  // Dynamic filter options & computed views for TR Good Condition (Batch R)
+  const goodOfficeOptions = useMemo(() => {
+    const set = new Set<string>();
+    trGoodConditionList.forEach(r => { if (r.feaOffice && r.feaOffice !== '-') set.add(r.feaOffice); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trGoodConditionList]);
+
+  const goodRatingOptions = useMemo(() => {
+    const set = new Set<number>();
+    trGoodConditionList.forEach(r => { if (r.ratedKva !== null) set.add(r.ratedKva); });
+    return Array.from(set).sort((a, b) => a - b);
+  }, [trGoodConditionList]);
+
+  const goodPhaseOptions = useMemo(() => {
+    const set = new Set<string>();
+    trGoodConditionList.forEach(r => { if (r.phase && r.phase !== '-') set.add(r.phase); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trGoodConditionList]);
+
+  const goodBatchOptions = useMemo(() => {
+    const set = new Set<string>();
+    trGoodConditionList.forEach(r => { if (r.batch && r.batch !== '-') set.add(r.batch); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trGoodConditionList]);
+
+  const goodResultOptions = useMemo(() => {
+    const set = new Set<string>();
+    trGoodConditionList.forEach(r => { if (r.sortResult && r.sortResult !== '-') set.add(r.sortResult); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trGoodConditionList]);
+
+  const goodWarehouseOptions = useMemo(() => {
+    const set = new Set<string>();
+    trGoodConditionList.forEach(r => { if (r.warehouseName && r.warehouseName !== '-') set.add(r.warehouseName); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [trGoodConditionList]);
+
+  const filteredGoodConditionList = useMemo(() => {
+    const q = goodSearchQuery.trim().toLowerCase();
+    return trGoodConditionList.filter(r => {
+      if (goodOfficeFilter !== 'all' && r.feaOffice !== goodOfficeFilter) return false;
+      if (goodRatingFilter !== 'all' && String(r.ratedKva ?? '') !== goodRatingFilter) return false;
+      if (goodPhaseFilter !== 'all' && r.phase !== goodPhaseFilter) return false;
+      if (goodBatchFilter !== 'all' && r.batch !== goodBatchFilter) return false;
+      if (goodResultFilter !== 'all' && r.sortResult !== goodResultFilter) return false;
+      if (goodWarehouseFilter !== 'all' && r.warehouseName !== goodWarehouseFilter) return false;
+      if (q) {
+        const hay = `${r.trCode} ${r.feaOffice} ${r.batch} ${r.health} ${r.sortResult} ${r.warehouseName} ${r.phase} ${r.ratedKva ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    trGoodConditionList,
+    goodSearchQuery,
+    goodOfficeFilter,
+    goodRatingFilter,
+    goodPhaseFilter,
+    goodBatchFilter,
+    goodResultFilter,
+    goodWarehouseFilter
+  ]);
+
+  const totalGoodPages = Math.ceil(filteredGoodConditionList.length / GOOD_ITEMS_PER_PAGE) || 1;
+  const paginatedGoodConditionList = useMemo(() => {
+    const start = (goodPage - 1) * GOOD_ITEMS_PER_PAGE;
+    return filteredGoodConditionList.slice(start, start + GOOD_ITEMS_PER_PAGE);
+  }, [filteredGoodConditionList, goodPage]);
+
+  const goodConditionStats = useMemo(() => {
+    const ratingSet = new Set<number>();
+    const officeSet = new Set<string>();
+    const warehouseSet = new Set<string>();
+    const resultCounts = new Map<string, number>();
+    let totalKva = 0;
+
+    filteredGoodConditionList.forEach(r => {
+      if (r.ratedKva !== null) {
+        ratingSet.add(r.ratedKva);
+        totalKva += r.ratedKva;
+      }
+      if (r.feaOffice && r.feaOffice !== '-') officeSet.add(r.feaOffice);
+      if (r.warehouseName && r.warehouseName !== '-') warehouseSet.add(r.warehouseName);
+      const resKey = r.sortResult && r.sortResult !== '-' ? r.sortResult : 'ไม่ระบุ';
+      resultCounts.set(resKey, (resultCounts.get(resKey) || 0) + 1);
+    });
+
+    const topResult = Array.from(resultCounts.entries()).sort((a, b) => b[1] - a[1])[0] || null;
+    return {
+      total: filteredGoodConditionList.length,
+      totalKva,
+      distinctRatings: ratingSet.size,
+      distinctOffices: officeSet.size,
+      distinctWarehouses: warehouseSet.size,
+      topResultLabel: topResult ? topResult[0] : '-',
+      topResultCount: topResult ? topResult[1] : 0
+    };
+  }, [filteredGoodConditionList]);
+
+  useEffect(() => {
+    setGoodPage(1);
+  }, [
+    goodSearchQuery,
+    goodOfficeFilter,
+    goodRatingFilter,
+    goodPhaseFilter,
+    goodBatchFilter,
+    goodResultFilter,
+    goodWarehouseFilter
+  ]);
 
   // Helper to extract [PEA หม้อแปลง => % load] from secondary sheets (ข้อมูล 1 ปีก่อน, ข้อมูล 2 ปีก่อน)
   const extractLoadMapFromSheet = (text: string): Map<string, number> => {
@@ -1776,6 +1956,25 @@ export default function App() {
           }
         }
 
+        // Fetch TR Good Condition (Batch R) sheet if available
+        const trGoodTitle = autoMatch.trGoodTitle || tabTitles.find(t => t === selectedTrGoodTab) || '';
+        let trGoodLoadedCount = 0;
+        if (trGoodTitle && tabTitles.includes(trGoodTitle)) {
+          setSelectedTrGoodTab(trGoodTitle);
+          try {
+            const trGoodRows = await fetchSheetValues(sheetId, trGoodTitle, token);
+            const parsedGood = parseTRGoodConditionRows(trGoodRows);
+            setTrGoodConditionList(parsedGood);
+            trGoodLoadedCount = parsedGood.length;
+            setGoodConditionStatus(`ซิงค์ชีท "${trGoodTitle}" สำเร็จ ${parsedGood.length.toLocaleString()} รายการ`);
+          } catch (e) {
+            console.warn('Could not fetch TR Good Condition sheet', e);
+            setGoodConditionStatus(`ไม่สามารถอ่านชีท "${trGoodTitle}" ได้`);
+          }
+        } else {
+          setGoodConditionStatus('ไม่พบแท็บ "TR Good Condition (Batch R)" ในไฟล์ Google Sheets นี้ (สามารถนำเข้า CSV/TSV ด้วยตนเองได้)');
+        }
+
         const parsed = parseSheetDataToTransformers(baseRows, prior1Rows, prior2Rows);
         if (parsed.transformers.length > 0) {
           setTransformers(parsed.transformers);
@@ -1784,7 +1983,7 @@ export default function App() {
           }
           const nowStr = new Date().toLocaleTimeString('th-TH');
           setLastSyncTime(nowStr);
-          setSyncStatus(`ซิงค์ข้อมูลสำเร็จ: ฐานข้อมูลจาก Google Sheets ID: ${sheetId} ชีท "${baseTitle}" (คอลัมน์ A เป็น PEA หม้อแปลง) วิเคราะห์ย้อนหลัง 2 ปี (${prior1Title ? `"${prior1Title}", ` : ''}${prior2Title ? `"${prior2Title}", ` : ''}) โหลดแล้ว ${parsed.transformers.length.toLocaleString()} รายการ (เวลา ${nowStr})`);
+          setSyncStatus(`ซิงค์ข้อมูลสำเร็จ: ฐานข้อมูลจาก Google Sheets ID: ${sheetId} ชีท "${baseTitle}" (คอลัมน์ A เป็น PEA หม้อแปลง) วิเคราะห์ย้อนหลัง 2 ปี (${prior1Title ? `"${prior1Title}", ` : ''}${prior2Title ? `"${prior2Title}", ` : ''}) โหลดแล้ว ${parsed.transformers.length.toLocaleString()} รายการ${trGoodLoadedCount > 0 ? ` | TR Good Condition ${trGoodLoadedCount.toLocaleString()} รายการ` : ''} (เวลา ${nowStr})`);
           setIsSyncing(false);
           return;
         }
@@ -1861,6 +2060,26 @@ export default function App() {
         }
       } catch {
         // continue
+      }
+
+      // Fetch TR Good Condition (Batch R) public CSV fallback
+      try {
+        const goodSheetName = encodeURIComponent(selectedTrGoodTab || 'TR Good Condition (Batch R)');
+        const respGood = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${goodSheetName}`);
+        if (respGood.ok) {
+          const text = await respGood.text();
+          if (text && !text.startsWith('<!DOCTYPE') && !text.includes('ServiceLogin')) {
+            const parsedGood = parseTRGoodConditionRows(parseCsvRows(text));
+            if (parsedGood.length > 0) {
+              setTrGoodConditionList(parsedGood);
+              setGoodConditionStatus(`ซิงค์ชีท "${selectedTrGoodTab || 'TR Good Condition (Batch R)'}" สำเร็จ ${parsedGood.length.toLocaleString()} รายการ`);
+            } else {
+              setGoodConditionStatus(`ไม่พบแถวข้อมูลในชีท "${selectedTrGoodTab || 'TR Good Condition (Batch R)'}"`);
+            }
+          }
+        }
+      } catch {
+        setGoodConditionStatus('ไม่สามารถดึงข้อมูลชีท "TR Good Condition (Batch R)" อัตโนมัติได้ กรุณาเข้าสู่ระบบ Google หรือกด "นำเข้าชีท"');
       }
 
       let success = false;
@@ -2247,6 +2466,7 @@ export default function App() {
               { id: 'target', label: 'หม้อแปลงเข้าเกณฑ์ลดขนาด', icon: AlertTriangle, count: stats.totalEligible, badgeColor: 'bg-rose-100 text-rose-700' },
               { id: 'map', label: 'แผนที่หม้อแปลง', icon: Layers, count: null },
               { id: 'trmatching', label: 'TR Matching', icon: Shuffle, count: trMatches.length, badgeColor: 'bg-indigo-100 text-indigo-700' },
+              { id: 'goodCondition', label: 'TR Good Condition (Batch R)', icon: PackageCheck, count: trGoodConditionList.length, badgeColor: 'bg-teal-100 text-teal-700' },
               { id: 'database', label: 'รายการหม้อแปลงทั้งหมด', icon: Layers, count: stats.total },
               { id: 'pea34', label: 'วิเคราะห์ราย 34 กฟฟ.', icon: Building2, count: 34 },
               { id: 'alerts', label: 'ศูนย์แจ้งเตือนอัตโนมัติ', icon: Bell, count: stats.totalEligible }
@@ -3239,17 +3459,13 @@ export default function App() {
             <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-start justify-between gap-4">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">
-                  {matchSourceCondition === 'rightsizing'
-                    ? 'การจับคู่หม้อแปลงเข้าเกณฑ์ลดขนาดกับหม้อแปลงโหลดเกิน (>80%)'
-                    : 'การจับคู่หม้อแปลงจ่ายโหลดปีปัจจุบัน < 30% กับหม้อแปลงโหลดเกิน (>80%)'}
+                  การจับคู่หม้อแปลงโหลดเกิน (&gt;80%) กับหม้อแปลงเข้าเกณฑ์ลดขนาด และ TR Good Condition (Batch R)
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  {matchSourceCondition === 'rightsizing'
-                    ? 'นำหม้อแปลงที่เข้าเกณฑ์ปรับลดขนาด (Rightsizing) '
-                    : 'นำหม้อแปลงที่จ่ายโหลดน้อยกว่า 30% ในปีปัจจุบัน (พิจารณาเฉพาะข้อมูลโหลดในปีปัจจุบันเท่านั้น) '}
-                  ไปจับคู่กับหม้อแปลงที่มีภาระโหลดปีปัจจุบันเกิน 80% (ตั้งแต่ขนาด 50 kVA 3 เฟส ขึ้นไป ที่มีค่ากระแสเฟส Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
-                  <strong className="text-emerald-700"> จับคู่ภายใน กฟฟ. เดียวกันก่อนเป็นอันดับแรก</strong> และ
-                  <strong className="text-indigo-700"> จับคู่ภายใน กฟฟ.13 จุดรวมงาน เดียวกัน เป็นอันดับรอง</strong> (ไม่ซ้ำกัน) คัดเลือกหม้อแปลงปลายทางที่อยู่ใกล้ที่สุดเป็นอันดับแรก และเมื่อจับคู่กันแล้ว % โหลดใหม่ทั้ง 2 เครื่องต้องอยู่ในช่วง{' '}
+                  จับคู่หม้อแปลงโหลดเกินปีปัจจุบัน (&gt;80%, ขนาด 50 kVA 3 เฟสขึ้นไป ที่มีค่า Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
+                  <strong className="text-emerald-700"> อันดับแรกจับคู่กับหม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing)</strong> และ
+                  <strong className="text-teal-700"> อันดับรองนำหม้อแปลงโหลดเกินที่เหลือมาจับคู่กับ TR Good Condition (Batch R)</strong>{' '}
+                  ทั้ง 2 อันดับจับคู่<strong>ภายใน กฟฟ. เดียวกันเท่านั้น</strong> (ไม่จับคู่ข้าม กฟฟ. ภายใต้ กฟฟ.13 จุดรวมงาน และไม่ซ้ำกัน) และควบคุมให้ % โหลดใหม่อยู่ในช่วง{' '}
                   <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
                 </p>
               </div>
@@ -3263,72 +3479,47 @@ export default function App() {
             </div>
 
             <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-4">
-              {/* Row 1: Primary Matching Conditions (Source Condition & Tier Priority) */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
+              {/* Row 1: Priority / Source Condition Filter (Strictly Same กฟฟ. Only) */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="block text-[11px] font-semibold text-slate-500">
-                    1. เงื่อนไขหม้อแปลงต้นทาง
+                    1. เงื่อนไขหม้อแปลงต้นทาง (จับคู่ภายใน กฟฟ. เดียวกันเท่านั้น)
                   </label>
-                  <div className="grid grid-cols-2 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                    <button
-                      onClick={() => setMatchSourceCondition('rightsizing')}
-                      className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
-                        matchSourceCondition === 'rightsizing'
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      เข้าเกณฑ์ Rightsizing ({rightsizingMatches.length.toLocaleString()})
-                    </button>
-                    <button
-                      onClick={() => setMatchSourceCondition('currentUnder30')}
-                      className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
-                        matchSourceCondition === 'currentUnder30'
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      โหลดปีปัจจุบัน &lt; 30% ({currentUnder30Matches.length.toLocaleString()})
-                    </button>
-                  </div>
+                  <span className="text-[11px] text-teal-700 font-medium">
+                    คลัง TR Good Condition (Batch R): {trGoodConditionList.length.toLocaleString()} เครื่อง
+                  </span>
                 </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-semibold text-slate-500">
-                    2. ลำดับการจับคู่
-                  </label>
-                  <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                    <button
-                      onClick={() => setMatchTierFilter('all')}
-                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
-                        matchTierFilter === 'all'
-                          ? 'bg-slate-800 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      ทั้งหมด ({matchTierCounts.total})
-                    </button>
-                    <button
-                      onClick={() => setMatchTierFilter('office34')}
-                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
-                        matchTierFilter === 'office34'
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      1. กฟฟ. เดียวกัน ({matchTierCounts.office34})
-                    </button>
-                    <button
-                      onClick={() => setMatchTierFilter('hub13')}
-                      className={`px-2.5 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
-                        matchTierFilter === 'hub13'
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      2. กฟฟ.13 จุดรวมงาน ({matchTierCounts.hub13})
-                    </button>
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                  <button
+                    onClick={() => setMatchSourceCondition('all')}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
+                      matchSourceCondition === 'all'
+                        ? 'bg-slate-800 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    ทั้งหมด ({trMatches.length.toLocaleString()})
+                  </button>
+                  <button
+                    onClick={() => setMatchSourceCondition('rightsizing')}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
+                      matchSourceCondition === 'rightsizing'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    1. เข้าเกณฑ์ Rightsizing ({rightsizingMatches.length.toLocaleString()})
+                  </button>
+                  <button
+                    onClick={() => setMatchSourceCondition('goodCondition')}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all cursor-pointer text-center whitespace-nowrap ${
+                      matchSourceCondition === 'goodCondition'
+                        ? 'bg-teal-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    2. TR Good Condition (Batch R) ({goodConditionMatches.length.toLocaleString()})
+                  </button>
                 </div>
               </div>
 
@@ -3414,18 +3605,24 @@ export default function App() {
                   </span>
                   <span className="text-slate-300">|</span>
                   <span>
-                    เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong>
+                    {matchSourceCondition === 'rightsizing' ? (
+                      <>เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong> (เฉพาะ กฟฟ. เดียวกัน)</>
+                    ) : matchSourceCondition === 'goodCondition' ? (
+                      <>เกณฑ์ % โหลดใหม่ปลายทาง: <strong className="font-mono text-teal-700">30 - 50%</strong> (เฉพาะ กฟฟ. เดียวกัน)</>
+                    ) : (
+                      <>เกณฑ์ % โหลดใหม่: <strong className="font-mono text-slate-700">30 - 50%</strong> (จับคู่เฉพาะ กฟฟ. เดียวกันทั้ง 2 อันดับ)</>
+                    )}
                   </span>
                 </div>
                 <button
                   onClick={() => {
+                    setMatchSourceCondition('all');
                     setMatchSearchQuery('');
-                    setMatchTierFilter('all');
                     setMatchHub('all');
                     setMatchOffice('all');
                     setMatchRating('all');
                   }}
-                  disabled={!matchSearchQuery && matchTierFilter === 'all' && matchHub === 'all' && matchOffice === 'all' && matchRating === 'all'}
+                  disabled={!matchSearchQuery && matchSourceCondition === 'all' && matchHub === 'all' && matchOffice === 'all' && matchRating === 'all'}
                   className="h-8 px-3.5 rounded-lg border border-rose-200 bg-rose-50/70 text-rose-600 hover:bg-rose-100 disabled:border-slate-200 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
                 >
                   ล้างตัวกรองทั้งหมด
@@ -3440,18 +3637,20 @@ export default function App() {
                     <tr className="bg-slate-100 text-slate-700 font-bold tracking-wider border-b border-slate-200">
                       <th className="py-2 px-1.5 text-center w-10">ที่</th>
                       <th className="py-2 px-2 text-left whitespace-nowrap">สังกัด / จุดรวมงาน</th>
-                      <th className="py-2 px-2 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
-                        หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด)' : '(<30%)'}
-                      </th>
-                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
-                        {matchSourceCondition === 'rightsizing' ? 'เดิม/แนะนำ' : 'เดิม/สลับ'}
-                      </th>
-                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">โหลด (%)</th>
                       <th className="py-2 px-2 text-left whitespace-nowrap leading-tight bg-rose-50/70 text-rose-900">
                         หม้อแปลงปลายทาง<br />(โหลดเกิน &gt;80%)
                       </th>
                       <th className="py-2 px-1.5 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">พิกัดเดิม</th>
                       <th className="py-2 px-1.5 text-center whitespace-nowrap bg-rose-50/70 text-rose-900">โหลดใหม่ (%)</th>
+                      <th className="py-2 px-2 text-left whitespace-nowrap leading-tight bg-emerald-50/70 text-emerald-900">
+                        หม้อแปลงต้นทาง<br />{matchSourceCondition === 'rightsizing' ? '(ลดขนาด)' : matchSourceCondition === 'goodCondition' ? '(Batch R คลังพัสดุ)' : '(ลดขนาด / Batch R)'}
+                      </th>
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
+                        {matchSourceCondition === 'rightsizing' ? 'เดิม/แนะนำ' : 'พิกัด (kVA)'}
+                      </th>
+                      <th className="py-2 px-1.5 text-center whitespace-nowrap bg-emerald-50/70 text-emerald-900">
+                        {matchSourceCondition === 'rightsizing' ? 'โหลด (%)' : matchSourceCondition === 'goodCondition' ? 'สภาพ / Batch' : 'โหลด / สภาพ'}
+                      </th>
                       <th className="py-2 px-1.5 text-center whitespace-nowrap bg-indigo-50/70 text-indigo-900">ระยะ (km)</th>
                       <th className="py-2 px-2 text-center whitespace-nowrap leading-tight">สถานะแผนงาน</th>
                       <th className="py-2 px-2 text-center whitespace-nowrap">จัดการ</th>
@@ -3460,15 +3659,29 @@ export default function App() {
                   <tbody className="divide-y divide-slate-200 text-xs">
                     {paginatedMatches.length === 0 ? (
                       <tr>
-                        <td colSpan={11} className="py-8 text-center text-slate-500 text-sm">
-                          ไม่พบการจับคู่หม้อแปลงตามเงื่อนไขในขณะนี้
+                        <td colSpan={11} className="py-8 text-center text-slate-500 text-sm space-y-2">
+                          {matchSourceCondition === 'goodCondition' && trGoodConditionList.length === 0 ? (
+                            <div className="space-y-2">
+                              <div>ยังไม่มีข้อมูลจากชีท &ldquo;TR Good Condition (Batch R)&rdquo; สำหรับนำมาจับคู่</div>
+                              <button
+                                type="button"
+                                onClick={() => setActiveTab('goodCondition')}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                ไปหน้า TR Good Condition (Batch R)
+                              </button>
+                            </div>
+                          ) : (
+                            'ไม่พบการจับคู่หม้อแปลงตามเงื่อนไขในขณะนี้'
+                          )}
                         </td>
                       </tr>
                     ) : (
-                      paginatedMatches.map(({ office, hubOffice, matchTier, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm }, idx) => {
+                      paginatedMatches.map(({ office, hubOffice, matchTier, sourceType, sourceTr, sourceEval, targetTr, targetNewLoadPct, distanceKm, goodMeta }, idx) => {
                         const matchPlanStatus = getMatchingPlanStatus(sourceTr.trCode, targetTr.trCode);
+                        const isGoodRow = sourceType === 'goodCondition';
                         return (
-                          <tr key={`${sourceTr.id}_${targetTr.id}`} className="hover:bg-slate-50 transition-colors">
+                          <tr key={`${sourceType}_${sourceTr.id}_${targetTr.id}`} className="hover:bg-slate-50 transition-colors">
                             <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
                               {(matchPage - 1) * MATCH_ITEMS_PER_PAGE + idx + 1}
                             </td>
@@ -3476,47 +3689,18 @@ export default function App() {
                               <div className="flex flex-col gap-0.5">
                                 <span
                                   className={`inline-flex items-center w-fit px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                    matchTier === 'office34'
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : 'bg-indigo-100 text-indigo-800'
+                                    isGoodRow
+                                      ? 'bg-teal-100 text-teal-800'
+                                      : 'bg-emerald-100 text-emerald-800'
                                   }`}
                                 >
-                                  {matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
+                                  {isGoodRow ? '2. TR Good Condition (Batch R)' : '1. เข้าเกณฑ์ Rightsizing'}
                                 </span>
-                                <div className="font-semibold text-slate-800">
-                                  {sourceTr.feaOffice === targetTr.feaOffice
-                                    ? office
-                                    : `${sourceTr.feaOffice} ↔ ${targetTr.feaOffice}`}
-                                </div>
+                                <div className="font-semibold text-slate-800">{office}</div>
                                 {hubOffice && (
                                   <div className="text-[10px] text-indigo-600 font-medium">จุดรวมงาน: {hubOffice}</div>
                                 )}
                               </div>
-                            </td>
-                            <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
-                              <button
-                                onClick={() =>
-                                  handleShowMatchedPairOnMap(
-                                    { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
-                                    'source'
-                                  )
-                                }
-                                className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
-                                title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
-                              >
-                                <span>{sourceTr.trCode}</span>
-                                <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
-                              </button>
-                              {sourceTr.feaOffice !== targetTr.feaOffice && (
-                                <div className="text-[10px] text-emerald-700/80 font-sans font-medium mt-0.5">{sourceTr.feaOffice}</div>
-                              )}
-                            </td>
-                            <td className="py-3 px-3 text-center font-mono text-xs whitespace-nowrap bg-emerald-50/30">
-                              <strong className="text-emerald-600">{sourceTr.ratedKva}</strong> → <strong className="text-rose-600">{sourceEval.recommendedKva}</strong>
-                            </td>
-                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-emerald-800 bg-emerald-50/30">
-                              <div>{format2Decimals(sourceTr.year3LoadPct)}</div>
-                              <div className="text-[10px] text-rose-600 font-sans font-medium">โหลดใหม่ {format2Decimals(sourceEval.newLoadPct)}%</div>
                             </td>
                             <td className="py-3 px-3 font-mono font-bold text-rose-700 text-xs whitespace-nowrap bg-rose-50/30">
                               <button
@@ -3527,14 +3711,11 @@ export default function App() {
                                   )
                                 }
                                 className="inline-flex items-center gap-1.5 text-rose-700 hover:text-rose-900 hover:underline cursor-pointer group"
-                                title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
+                                title="กดเพื่อดูตำแหน่งหม้อแปลงปลายทางบนแผนที่หม้อแปลง"
                               >
                                 <span>{targetTr.trCode}</span>
                                 <ExternalLink className="w-3.5 h-3.5 text-rose-500 group-hover:text-rose-800 transition-colors" />
                               </button>
-                              {sourceTr.feaOffice !== targetTr.feaOffice && (
-                                <div className="text-[10px] text-rose-700/80 font-sans font-medium mt-0.5">{targetTr.feaOffice}</div>
-                              )}
                             </td>
                             <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-600 whitespace-nowrap bg-rose-50/30">
                               {targetTr.ratedKva}
@@ -3542,6 +3723,63 @@ export default function App() {
                             <td className="py-3 px-3 text-center font-mono text-xs font-bold text-rose-800 bg-rose-50/30">
                               <div>{format2Decimals(targetTr.year3LoadPct)}</div>
                               <div className="text-[10px] text-emerald-600 font-sans font-medium">โหลดใหม่ {format2Decimals(targetNewLoadPct)}%</div>
+                            </td>
+                            <td className="py-3 px-3 font-mono font-bold text-emerald-700 text-xs whitespace-nowrap bg-emerald-50/30">
+                              {isGoodRow ? (
+                                <button
+                                  onClick={() => {
+                                    setGoodSearchQuery(sourceTr.trCode);
+                                    setActiveTab('goodCondition');
+                                  }}
+                                  className="inline-flex items-center gap-1.5 text-teal-700 hover:text-teal-900 hover:underline cursor-pointer group"
+                                  title="กดเพื่อดูรายการหม้อแปลงนี้ในหน้า TR Good Condition (Batch R)"
+                                >
+                                  <span>{sourceTr.trCode}</span>
+                                  <ExternalLink className="w-3.5 h-3.5 text-teal-500 group-hover:text-teal-800 transition-colors" />
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() =>
+                                    handleShowMatchedPairOnMap(
+                                      { sourceTr, targetTr, sourceEval, targetNewLoadPct, distanceKm, matchTier },
+                                      'source'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 hover:underline cursor-pointer group"
+                                  title="กดเพื่อดูตำแหน่งหม้อแปลงต้นทางและปลายทางบนแผนที่หม้อแปลง"
+                                >
+                                  <span>{sourceTr.trCode}</span>
+                                  <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
+                                </button>
+                              )}
+                              {isGoodRow && goodMeta?.warehouseName && goodMeta.warehouseName !== '-' && (
+                                <div className="text-[10px] text-teal-700/80 font-sans font-medium mt-0.5">{goodMeta.warehouseName}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs whitespace-nowrap bg-emerald-50/30">
+                              {isGoodRow ? (
+                                <strong className="text-teal-700">{sourceTr.ratedKva}</strong>
+                              ) : (
+                                <><strong className="text-emerald-600">{sourceTr.ratedKva}</strong> → <strong className="text-rose-600">{sourceEval.recommendedKva}</strong></>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center font-mono text-xs font-bold text-emerald-800 bg-emerald-50/30">
+                              {isGoodRow ? (
+                                <div className="font-sans space-y-0.5">
+                                  <div className="text-[11px] font-semibold text-teal-800">
+                                    {goodMeta?.sortResult && goodMeta.sortResult !== '-' ? goodMeta.sortResult : (goodMeta?.health && goodMeta.health !== '-' ? goodMeta.health : 'สภาพดี')}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 font-normal">
+                                    {goodMeta?.batch && goodMeta.batch !== '-' ? `Batch ${goodMeta.batch}` : 'Batch R'}
+                                    {goodMeta?.ageYears && goodMeta.ageYears !== '-' ? ` • ${goodMeta.ageYears} ปี` : ''}
+                                  </div>
+                                </div>
+                              ) : (
+                                <>
+                                  <div>{format2Decimals(sourceTr.year3LoadPct)}</div>
+                                  <div className="text-[10px] text-rose-600 font-sans font-medium">โหลดใหม่ {format2Decimals(sourceEval.newLoadPct)}%</div>
+                                </>
+                              )}
                             </td>
                             <td className="py-3 px-3 text-center font-mono text-xs font-bold text-indigo-700 bg-indigo-50/30 whitespace-nowrap">
                               {distanceKm !== null ? `${distanceKm} km` : '-'}
@@ -3573,7 +3811,7 @@ export default function App() {
                             </td>
                             <td className="py-3 px-3 text-center whitespace-nowrap space-x-1">
                               <button
-                                onClick={() => setSelectedTransformer(sourceTr)}
+                                onClick={() => setSelectedTransformer(isGoodRow ? targetTr : sourceTr)}
                                 className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded transition-colors cursor-pointer"
                               >
                                 รายละเอียด
@@ -3880,6 +4118,404 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* ================= TAB: TR GOOD CONDITION (BATCH R) ================= */}
+        {activeTab === 'goodCondition' && (
+          <div className="space-y-6">
+            {/* Header Card */}
+            <div className="bg-white rounded-xl p-6 border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <div className="w-9 h-9 rounded-lg bg-teal-50 border border-teal-200 flex items-center justify-center shrink-0">
+                    <PackageCheck className="w-5 h-5 text-teal-700" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">
+                      ข้อมูลหม้อแปลงสภาพดี (TR Good Condition - Batch R)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      รายการหม้อแปลงรื้อถอนสภาพดีที่จัดเก็บในคลังพัสดุ พร้อมนำกลับไปติดตั้งใหม่
+                    </p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500 pt-1">
+                  สถานะชีท: <span className="font-medium text-teal-700">{goodConditionStatus}</span>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleSyncGoogleSheet()}
+                  disabled={isSyncing}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer shadow-xs"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isSyncing ? 'กำลังซิงค์...' : 'ซิงค์ชีท'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportTab('goodCondition');
+                    setImportStatus('');
+                    setShowImportModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                >
+                  <FileUp className="w-3.5 h-3.5" />
+                  <span>นำเข้าชีท</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportTRGoodConditionToExcel(filteredGoodConditionList)}
+                  disabled={filteredGoodConditionList.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer shadow-xs"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ส่งออกข้อมูล (Excel)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* KPI Summary Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs">
+                <div className="text-xs font-medium text-slate-500">จำนวนหม้อแปลง (ตามตัวกรอง)</div>
+                <div className="mt-1.5 flex items-baseline gap-2">
+                  <span className="text-2xl font-bold text-slate-900 font-mono">
+                    {goodConditionStats.total.toLocaleString()}
+                  </span>
+                  <span className="text-xs text-slate-500">เครื่อง</span>
+                </div>
+                <div className="mt-1 text-[11px] text-teal-700">
+                  ทั้งหมดในชีท {trGoodConditionList.length.toLocaleString()} เครื่อง
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs">
+                <div className="text-xs font-medium text-slate-500">พิกัดรวม (kVA)</div>
+                <div className="mt-1.5 flex items-baseline gap-2">
+                  <span className="text-2xl font-bold text-teal-700 font-mono">
+                    {goodConditionStats.totalKva.toLocaleString()}
+                  </span>
+                  <span className="text-xs text-slate-500">kVA</span>
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  ครอบคลุม {goodConditionStats.distinctRatings} ขนาดพิกัด
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs">
+                <div className="text-xs font-medium text-slate-500">จำนวน กฟฟ. / คลังพัสดุ</div>
+                <div className="mt-1.5 flex items-baseline gap-2">
+                  <span className="text-2xl font-bold text-indigo-700 font-mono">
+                    {goodConditionStats.distinctOffices}
+                  </span>
+                  <span className="text-xs text-slate-500">กฟฟ.</span>
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  จัดเก็บใน {goodConditionStats.distinctWarehouses} คลังพัสดุ
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs">
+                <div className="text-xs font-medium text-slate-500">ผลการคัดแยกหลัก</div>
+                <div className="mt-1.5 text-lg font-bold text-emerald-700 truncate" title={goodConditionStats.topResultLabel}>
+                  {goodConditionStats.topResultLabel}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  จำนวน {goodConditionStats.topResultCount.toLocaleString()} เครื่อง
+                </div>
+              </div>
+            </div>
+
+            {/* Search & Filters */}
+            <div className="bg-white rounded-xl p-4 border border-slate-200 shadow-xs space-y-3">
+              <div className="flex flex-col md:flex-row gap-3">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={goodSearchQuery}
+                    onChange={(e) => setGoodSearchQuery(e.target.value)}
+                    placeholder="ค้นหา PEA หม้อแปลง, กฟฟ., Batch, Health, ผลการคัดแยก หรือชื่อคลังพัสดุ..."
+                    className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500 bg-slate-50/60"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGoodSearchQuery('');
+                    setGoodOfficeFilter('all');
+                    setGoodRatingFilter('all');
+                    setGoodPhaseFilter('all');
+                    setGoodBatchFilter('all');
+                    setGoodResultFilter('all');
+                    setGoodWarehouseFilter('all');
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  ล้างตัวกรองทั้งหมด
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">กฟฟ.</label>
+                  <select
+                    value={goodOfficeFilter}
+                    onChange={(e) => setGoodOfficeFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุก กฟฟ. ({goodOfficeOptions.length})</option>
+                    {goodOfficeOptions.map(opt => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">พิกัด (kVA)</label>
+                  <select
+                    value={goodRatingFilter}
+                    onChange={(e) => setGoodRatingFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุกพิกัด ({goodRatingOptions.length})</option>
+                    {goodRatingOptions.map(opt => (
+                      <option key={opt} value={String(opt)}>{opt} kVA</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">เฟส</label>
+                  <select
+                    value={goodPhaseFilter}
+                    onChange={(e) => setGoodPhaseFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุกเฟส ({goodPhaseOptions.length})</option>
+                    {goodPhaseOptions.map(opt => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">Batch</label>
+                  <select
+                    value={goodBatchFilter}
+                    onChange={(e) => setGoodBatchFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุก Batch ({goodBatchOptions.length})</option>
+                    {goodBatchOptions.map(opt => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">ผลการคัดแยก</label>
+                  <select
+                    value={goodResultFilter}
+                    onChange={(e) => setGoodResultFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุกผลการคัดแยก ({goodResultOptions.length})</option>
+                    {goodResultOptions.map(opt => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-500 mb-1">ชื่อคลังพัสดุ</label>
+                  <select
+                    value={goodWarehouseFilter}
+                    onChange={(e) => setGoodWarehouseFilter(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-teal-500"
+                  >
+                    <option value="all">ทุกคลังพัสดุ ({goodWarehouseOptions.length})</option>
+                    {goodWarehouseOptions.map(opt => (
+                      <option key={opt} value={opt}>{opt}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* Table Card */}
+            <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <tr>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">ที่</th>
+                      <th className="py-2.5 px-2.5 whitespace-nowrap">PEA หม้อแปลง</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">พิกัด (kVA)</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">เฟส</th>
+                      <th className="py-2.5 px-2.5 whitespace-nowrap">กฟฟ.</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">Batch</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">อายุ (ปี)</th>
+                      <th className="py-2.5 px-2 text-center whitespace-nowrap">Health</th>
+                      <th className="py-2.5 px-2.5 text-center whitespace-nowrap">ผลการคัดแยก</th>
+                      <th className="py-2.5 px-2.5 whitespace-nowrap">ชื่อคลังพัสดุ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {trGoodConditionList.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-12 px-4 text-center">
+                          <div className="max-w-md mx-auto space-y-3">
+                            <div className="w-12 h-12 rounded-full bg-teal-50 border border-teal-100 flex items-center justify-center mx-auto">
+                              <PackageCheck className="w-6 h-6 text-teal-600" />
+                            </div>
+                            <div className="text-sm font-bold text-slate-800">
+                              ยังไม่มีข้อมูลจากชีท &ldquo;TR Good Condition (Batch R)&rdquo;
+                            </div>
+                            <p className="text-xs text-slate-500">
+                              กด &ldquo;ซิงค์ชีท&rdquo; เพื่อดึงข้อมูลล่าสุดจาก Google Sheets หรือกด &ldquo;นำเข้าชีท&rdquo; เพื่อวางข้อมูล/อัปโหลดไฟล์ CSV จากแท็บดังกล่าว
+                            </p>
+                            <div className="flex items-center justify-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleSyncGoogleSheet()}
+                                disabled={isSyncing}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                                <span>ซิงค์จาก Google Sheets</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setImportTab('goodCondition');
+                                  setImportStatus('');
+                                  setShowImportModal(true);
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                <FileUp className="w-3.5 h-3.5" />
+                                <span>นำเข้า CSV / วางข้อมูล</span>
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    ) : paginatedGoodConditionList.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-10 px-4 text-center text-slate-500">
+                          ไม่พบรายการที่ตรงกับคำค้นหาหรือตัวกรองที่เลือก
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedGoodConditionList.map((rec, idx) => {
+                        const rowNo = (goodPage - 1) * GOOD_ITEMS_PER_PAGE + idx + 1;
+                        const resultLower = rec.sortResult.toLowerCase();
+                        const resultBadgeClass =
+                          /good|สภาพดี|ผ่าน|พร้อม|reuse|usable|ปกติ|^ดี/.test(resultLower)
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : /ซ่อม|ปรับปรุง|ปานกลาง|fair|medium|repair|รอ/.test(resultLower)
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : /ชำรุด|เสีย|ไม่ผ่าน|scrap|poor|bad|จำหน่าย/.test(resultLower)
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : 'bg-slate-100 text-slate-700 border-slate-200';
+
+                        const healthLower = rec.health.toLowerCase();
+                        const healthBadgeClass =
+                          /good|ดีมาก|^ดี|high|healthy|ปกติ/.test(healthLower)
+                            ? 'bg-teal-50 text-teal-700 border-teal-200'
+                            : /fair|ปานกลาง|moderate|medium|เฝ้าระวัง/.test(healthLower)
+                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                            : /poor|bad|ต่ำ|เสี่ยง|ชำรุด/.test(healthLower)
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : 'bg-slate-50 text-slate-700 border-slate-200';
+
+                        return (
+                          <tr key={rec.id} className="hover:bg-teal-50/30 transition-colors">
+                            <td className="py-2 px-2 text-center text-slate-400 font-mono whitespace-nowrap">
+                              {rowNo}
+                            </td>
+                            <td className="py-2 px-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                              {rec.trCode}
+                            </td>
+                            <td className="py-2 px-2 text-center font-mono font-semibold text-teal-700 whitespace-nowrap">
+                              {rec.ratedKva !== null ? rec.ratedKva.toLocaleString() : '-'}
+                            </td>
+                            <td className="py-2 px-2 text-center text-slate-700 whitespace-nowrap">
+                              {rec.phase}
+                            </td>
+                            <td className="py-2 px-2.5 text-slate-800 whitespace-nowrap">
+                              {rec.feaOffice}
+                            </td>
+                            <td className="py-2 px-2 text-center font-mono text-slate-700 whitespace-nowrap">
+                              {rec.batch}
+                            </td>
+                            <td className="py-2 px-2 text-center font-mono text-slate-700 whitespace-nowrap">
+                              {rec.ageYears}
+                            </td>
+                            <td className="py-2 px-2 text-center whitespace-nowrap">
+                              {rec.health !== '-' ? (
+                                <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] font-semibold ${healthBadgeClass}`}>
+                                  {rec.health}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                              {rec.sortResult !== '-' ? (
+                                <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] font-semibold ${resultBadgeClass}`}>
+                                  {rec.sortResult}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 text-slate-700 whitespace-nowrap">
+                              {rec.warehouseName}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Pagination */}
+            {filteredGoodConditionList.length > 0 && (
+              <div className="bg-white rounded-xl px-5 py-3 border border-slate-200 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+                <span className="text-slate-500">
+                  แสดงรายการที่ {((goodPage - 1) * GOOD_ITEMS_PER_PAGE) + 1} ถึง {Math.min(goodPage * GOOD_ITEMS_PER_PAGE, filteredGoodConditionList.length)} จากทั้งหมด {filteredGoodConditionList.length.toLocaleString()} รายการ (แสดงหน้าละ {GOOD_ITEMS_PER_PAGE} รายการ)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setGoodPage(prev => Math.max(prev - 1, 1))}
+                    disabled={goodPage === 1}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium cursor-pointer"
+                  >
+                    ก่อนหน้า
+                  </button>
+                  <span className="px-3 py-1.5 font-medium text-slate-700">
+                    หน้า {goodPage} จาก {totalGoodPages}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setGoodPage(prev => Math.min(prev + 1, totalGoodPages))}
+                    disabled={goodPage === totalGoodPages}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium cursor-pointer"
+                  >
+                    ถัดไป
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
       {/* Modal: Transformer Detail & Simulation */}
@@ -3997,12 +4633,14 @@ export default function App() {
                         </h4>
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                            matchedPair.matchTier === 'office34'
-                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                              : 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                            matchedPair.sourceType === 'goodCondition'
+                              ? 'bg-teal-100 text-teal-800 border border-teal-200'
+                              : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                           }`}
                         >
-                          {matchedPair.matchTier === 'office34' ? '1. ภายใน กฟฟ. เดียวกัน' : '2. กฟฟ.13 จุดรวมงาน'}
+                          {matchedPair.sourceType === 'goodCondition'
+                            ? '2. TR Good Condition (Batch R)'
+                            : '1. เข้าเกณฑ์ Rightsizing (กฟฟ. เดียวกัน)'}
                         </span>
                       </div>
 
@@ -4012,9 +4650,9 @@ export default function App() {
                             <span className="text-[11px] text-slate-500 block">
                               {isSourceInMatch
                                 ? 'PEA หม้อแปลงที่จับคู่ด้วย (ปลายทาง โหลดเกิน >80%)'
-                                : matchSourceCondition === 'rightsizing'
-                                  ? 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง Rightsizing)'
-                                  : 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทางโหลดปีปัจจุบัน < 30%)'}
+                                : matchedPair.sourceType === 'goodCondition'
+                                  ? 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง TR Good Condition - Batch R)'
+                                  : 'PEA หม้อแปลงที่จับคู่ด้วย (ต้นทาง Rightsizing)'}
                             </span>
                             <button
                               onClick={() => {
@@ -4279,13 +4917,24 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setImportTab('all')}
-                className={`py-2 px-3 border-b-2 rounded-t-lg transition-colors cursor-pointer ${
+                className={`py-2 px-3 border-b-2 rounded-t-lg transition-colors cursor-pointer whitespace-nowrap ${
                   importTab === 'all'
                     ? 'border-indigo-600 text-indigo-700 bg-indigo-50 font-bold'
                     : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                 }`}
               >
                 4. วางแบบรวม (All-in-One)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportTab('goodCondition')}
+                className={`py-2 px-3 border-b-2 rounded-t-lg transition-colors cursor-pointer whitespace-nowrap ${
+                  importTab === 'goodCondition'
+                    ? 'border-teal-600 text-teal-700 bg-teal-50 font-bold'
+                    : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                }`}
+              >
+                5. TR Good Condition (Batch R) {goodConditionInput ? '✓' : ''}
               </button>
             </div>
 
@@ -4322,6 +4971,14 @@ export default function App() {
                   </p>
                 </div>
               )}
+              {importTab === 'goodCondition' && (
+                <div>
+                  <p className="font-bold text-teal-900">📋 ชีท &ldquo;TR Good Condition (Batch R)&rdquo; (หม้อแปลงสภาพดีในคลังพัสดุ):</p>
+                  <p className="text-slate-600">
+                    รองรับหัวตาราง: <strong>PEA หม้อแปลง, พิกัด (kVA), เฟส, กฟฟ., Batch, อายุ (ปี), Health, ผลการคัดแยก, ชื่อคลังพัสดุ</strong>
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -4331,6 +4988,7 @@ export default function App() {
                   {importTab === 'year1' && 'วางข้อความชีท "ข้อมูล 1 ปีก่อน" (TSV / CSV):'}
                   {importTab === 'year2' && 'วางข้อความชีท "ข้อมูล 2 ปีก่อน" (TSV / CSV):'}
                   {importTab === 'all' && 'วางข้อมูลรวมทุกชีท (TSV / CSV):'}
+                  {importTab === 'goodCondition' && 'วางข้อความชีท "TR Good Condition (Batch R)" (TSV / CSV):'}
                 </label>
                 <label className="text-indigo-600 font-semibold cursor-pointer hover:underline flex items-center gap-1">
                   <FileUp className="w-3.5 h-3.5" />
@@ -4349,6 +5007,7 @@ export default function App() {
                             if (importTab === 'current') setCurrentYearInput(content);
                             else if (importTab === 'year1') setYear1Input(content);
                             else if (importTab === 'year2') setYear2Input(content);
+                            else if (importTab === 'goodCondition') setGoodConditionInput(content);
                             else setPastedText(content);
                           }
                         };
@@ -4395,6 +5054,15 @@ export default function App() {
                   className="w-full p-3 text-xs font-mono border border-slate-300 rounded-xl focus:outline-none focus:border-indigo-500 bg-slate-50"
                 />
               )}
+              {importTab === 'goodCondition' && (
+                <textarea
+                  rows={8}
+                  value={goodConditionInput}
+                  onChange={(e) => setGoodConditionInput(e.target.value)}
+                  placeholder="วางข้อมูลจากชีท TR Good Condition (Batch R) ที่นี่ (PEA หม้อแปลง, พิกัด (kVA), เฟส, กฟฟ., Batch, อายุ (ปี), Health, ผลการคัดแยก, ชื่อคลังพัสดุ)..."
+                  className="w-full p-3 text-xs font-mono border border-slate-300 rounded-xl focus:outline-none focus:border-teal-500 bg-slate-50"
+                />
+              )}
             </div>
 
             {/* Status overview badges */}
@@ -4431,6 +5099,27 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    if (importTab === 'goodCondition') {
+                      const raw = goodConditionInput.trim();
+                      if (!raw) {
+                        setImportStatus('กรุณาวางข้อมูลหรือเลือกไฟล์ CSV ของชีท "TR Good Condition (Batch R)" ก่อนกดนำเข้า');
+                        return;
+                      }
+                      const parsedGood = parseTRGoodConditionRows(parseCsvRows(raw));
+                      if (parsedGood.length > 0) {
+                        setTrGoodConditionList(parsedGood);
+                        setGoodConditionStatus(`นำเข้าข้อมูลด้วยตนเองสำเร็จ ${parsedGood.length.toLocaleString()} รายการ`);
+                        setImportStatus(`นำเข้าสำเร็จ: โหลดข้อมูล TR Good Condition (Batch R) จำนวน ${parsedGood.length.toLocaleString()} รายการเรียบร้อยแล้ว`);
+                        setActiveTab('goodCondition');
+                        setTimeout(() => {
+                          setShowImportModal(false);
+                          setImportStatus('');
+                        }, 900);
+                      } else {
+                        setImportStatus('ไม่พบรายการหม้อแปลง กรุณาตรวจสอบหัวตาราง PEA หม้อแปลง, พิกัด (kVA), เฟส, กฟฟ., Batch, อายุ (ปี), Health, ผลการคัดแยก, ชื่อคลังพัสดุ');
+                      }
+                      return;
+                    }
                     const baseContent = currentYearInput.trim() || pastedText.trim();
                     if (!baseContent) {
                       setImportStatus('กรุณาวางข้อมูลชีท "ข้อมูลปีปัจจุบัน" (คอลัมน์ A: PEA หม้อแปลง) ก่อนกดประมวลผล');
@@ -4447,10 +5136,14 @@ export default function App() {
                       setImportStatus('ไม่สามารถอ่านข้อมูลได้ กรุณาตรวจสอบว่ามีข้อมูลคอลัมน์ A (PEA หม้อแปลง)');
                     }
                   }}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer flex items-center gap-2"
+                  className={`px-4 py-2 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer flex items-center gap-2 ${
+                    importTab === 'goodCondition'
+                      ? 'bg-teal-600 hover:bg-teal-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>ประมวลผลวิเคราะห์ย้อนกลับ 2 ปี</span>
+                  <span>{importTab === 'goodCondition' ? 'นำเข้าข้อมูล TR Good Condition (Batch R)' : 'ประมวลผลวิเคราะห์ย้อนกลับ 2 ปี'}</span>
                 </button>
               </div>
             </div>

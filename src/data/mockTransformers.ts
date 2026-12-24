@@ -16,6 +16,7 @@ export interface TransformerRecord {
   longitude?: number; // จากชีท คอลัมน์ AI
   installationDate: string;
   status: 'Normal' | 'Target Rightsizing' | 'Pending' | 'Action Planned' | 'In Progress' | 'Completed';
+  isGoodConditionWarehouse?: boolean; // หม้อแปลงรื้อถอนสภาพดีจากคลังพัสดุ (TR Good Condition / Batch R)
 }
 
 export type PlanWorkStatus = 'Pending' | 'Action Planned' | 'In Progress' | 'Completed';
