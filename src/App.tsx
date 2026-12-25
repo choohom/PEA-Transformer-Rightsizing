@@ -94,7 +94,7 @@ interface MatchedMapPair {
   sourceNewLoadPct: number | null;
   targetNewLoadPct: number;
   distanceKm: number | null;
-  matchTier: 'office34' | 'hub13';
+  matchTier: 'office34' | 'hub13' | 'neighbor';
 }
 
 interface MapLibreContainerProps {
@@ -665,7 +665,7 @@ export default function App() {
       sourceEval: { recommendedKva: number | null; newLoadPct: number | null };
       targetNewLoadPct: number;
       distanceKm: number | null;
-      matchTier: 'office34' | 'hub13';
+      matchTier: 'office34' | 'hub13' | 'neighbor';
     },
     clickedRole: 'source' | 'target'
   ) => {
@@ -760,9 +760,14 @@ export default function App() {
   // States for TR Matching source type filter (Priority 1: Rightsizing, Priority 2: TR Good Condition Batch R)
   const [matchSourceCondition, setMatchSourceCondition] = useState<'all' | 'rightsizing' | 'goodCondition'>('all');
 
-  // Helper function to verify if new load percentage falls within 30% - 50% (inclusive)
-  const isInMatchLoadRange = (loadPct: number): boolean => {
+  // Helper function to verify if new load percentage falls within 30% - 50% (inclusive) for Rightsizing matching
+  const isInMatchLoadRange50 = (loadPct: number): boolean => {
     return loadPct >= 30 && loadPct <= 50;
+  };
+
+  // Helper function to verify if new load percentage falls within 30% - 60% (inclusive) for TR Good Condition (Batch R) matching
+  const isInMatchLoadRange = (loadPct: number): boolean => {
+    return loadPct >= 30 && loadPct <= 60;
   };
 
   // Normalize PEA office name for matching between transformer sheet & TR Good Condition sheet
@@ -773,9 +778,19 @@ export default function App() {
       .trim()
       .toLowerCase();
 
-  // Compute TR Matching pairs (Strictly within the SAME กฟฟ. only — NO hub13 cross-office matching, NO duplicates):
-  // Priority 1 (อันดับแรก): จับคู่หม้อแปลงโหลดเกิน (>80%) กับ หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกัน
-  // Priority 2 (อันดับรอง): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกัน
+  // Compute TR Matching pairs (NO duplicates):
+  // Priority 1 (อันดับแรก): จับคู่หม้อแปลงโหลดเกิน (>80%) กับ หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกัน (30 - 50%)
+  // Priority 2 (อันดับรอง - กฟฟ. เดียวกัน): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกัน (30 - 60%)
+  // Priority 3 (อันดับรอง - กฟฟ.13 จุดรวมงาน): นำหม้อแปลงโหลดเกิน (>80%) และ TR Good Condition (Batch R) ที่เหลือ มาจับคู่ภายใน กฟฟ.13 จุดรวมงาน (30 - 60%)
+  // Priority 4 (กรณีพิเศษ - กฟฟ.ใกล้เคียง): นำหม้อแปลงโหลดเกินที่ยังเหลือ มาจับคู่กับ TR Good Condition (Batch R) ที่เหลือจาก กฟฟ.ใกล้เคียงตามรายการที่กำหนด (30 - 60%)
+  const NEIGHBOR_GOOD_OFFICES: Record<string, string[]> = {
+    'ยะลา': ['ปัตตานี', 'สายบุรี', 'นราธิวาส'],
+    'บันนังสตา': ['ยะลา', 'ปัตตานี', 'สายบุรี', 'นราธิวาส'],
+    'หนองจิก': ['ยะลา', 'สายบุรี', 'นราธิวาส', 'จะนะ'],
+    'รามัน': ['ปัตตานี', 'สายบุรี', 'นราธิวาส', 'จะนะ'],
+    'หาดใหญ่': ['สงขลา', 'จะนะ', 'สะเดา', 'พัทลุง'],
+  };
+
   const computeTrMatches = (
     allTransformers: TransformerRecord[],
     goodConditionRecords: TRGoodConditionRecord[] = []
@@ -792,7 +807,7 @@ export default function App() {
     const matches: {
       office: string;
       hubOffice: string;
-      matchTier: 'office34' | 'hub13';
+      matchTier: 'office34' | 'hub13' | 'neighbor';
       sourceType: 'rightsizing' | 'goodCondition';
       sourceTr: TransformerRecord;
       sourceEval: any;
@@ -806,12 +821,17 @@ export default function App() {
     const goodConditionSources: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta: TrMatchGoodMeta }[] = [];
     const overloadedList: { tr: TransformerRecord; hub: string }[] = [];
 
-    // Build canonical office map from main transformer dataset for robust matching with Batch R sheet
+    // Build canonical office and hub maps from main transformer dataset for robust matching with Batch R sheet
     const officeKeyToCanonical = new Map<string, string>();
+    const officeKeyToHub = new Map<string, string>();
     allTransformers.forEach(tr => {
       const key = normalizeOfficeKey(tr.feaOffice);
       if (key && !officeKeyToCanonical.has(key)) {
         officeKeyToCanonical.set(key, tr.feaOffice);
+      }
+      if (key && !officeKeyToHub.has(key)) {
+        const hubVal = tr.hubOffice?.trim() || getHub13ForOffice(tr.feaOffice);
+        if (hubVal) officeKeyToHub.set(key, hubVal);
       }
     });
 
@@ -819,7 +839,7 @@ export default function App() {
       const hub = tr.hubOffice?.trim() || getHub13ForOffice(tr.feaOffice);
 
       const evalRes = evaluateTransformerRightsizing(tr);
-      if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange(evalRes.newLoadPct)) {
+      if (evalRes.isEligible && evalRes.newLoadPct !== null && isInMatchLoadRange50(evalRes.newLoadPct)) {
         rightsizingSources.push({ tr, evalRes, hub });
       }
 
@@ -838,7 +858,7 @@ export default function App() {
       const officeKey = normalizeOfficeKey(rec.feaOffice);
       if (!officeKey) return;
       const canonicalOffice = officeKeyToCanonical.get(officeKey) || rec.feaOffice.trim();
-      const hub = getHub13ForOffice(canonicalOffice);
+      const hub = officeKeyToHub.get(officeKey) || getHub13ForOffice(canonicalOffice);
       const warehouseTr: TransformerRecord = {
         id: rec.id,
         trCode: rec.trCode,
@@ -1012,7 +1032,7 @@ export default function App() {
       if (t.ratedKva !== sourceEval.recommendedKva) return null;
       const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
       const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-      if (!isInMatchLoadRange(newTargetLoadPct)) return null;
+      if (!isInMatchLoadRange50(newTargetLoadPct)) return null;
 
       const dist = calculateDistanceKm(
         (sourceTr as any).latitude,
@@ -1024,7 +1044,7 @@ export default function App() {
       return baseCost - t.year3LoadPct * 0.00001; // Closest distance first, higher overloaded % tie-breaker
     };
 
-    const getGoodConditionEdgeCost = (
+    const createGoodConditionEdgeCost = (checkRange: (pct: number) => boolean) => (
       sourceItem: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta: TrMatchGoodMeta },
       targetItem: { tr: TransformerRecord; hub: string }
     ): number | null => {
@@ -1032,11 +1052,11 @@ export default function App() {
       const t = targetItem.tr;
 
       if (t.id === sourceTr.id) return null;
-      // TR Good Condition (Batch R): ต้องมีพิกัดใหญ่กว่าหม้อแปลงเดิม และเมื่อนำไปติดตั้งแล้ว % โหลดใหม่ต้องอยู่ในช่วง 30 - 50%
+      // TR Good Condition (Batch R): ต้องมีพิกัดใหญ่กว่าหม้อแปลงเดิม และ % โหลดใหม่ต้องอยู่ในช่วงที่กำหนด
       if (sourceTr.ratedKva <= t.ratedKva) return null;
       const targetActualKva = (t.year3LoadPct / 100) * t.ratedKva;
       const newTargetLoadPct = Number(((targetActualKva / sourceTr.ratedKva) * 100).toFixed(2));
-      if (!isInMatchLoadRange(newTargetLoadPct)) return null;
+      if (!checkRange(newTargetLoadPct)) return null;
 
       // เลือกขนาดพิกัดที่เหมาะสมที่สุด (ไม่ใหญ่เกินจำเป็น) และให้ความสำคัญกับเครื่องที่โหลดเกินสูงก่อน
       return sourceTr.ratedKva * 10 - t.year3LoadPct * 0.1;
@@ -1045,7 +1065,8 @@ export default function App() {
     const buildMatchRecord = (
       sourceItem: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta?: TrMatchGoodMeta },
       targetItem: { tr: TransformerRecord; hub: string },
-      sourceType: 'rightsizing' | 'goodCondition'
+      sourceType: 'rightsizing' | 'goodCondition',
+      tier: 'office34' | 'hub13' | 'neighbor' = 'office34'
     ) => {
       const sourceTr = sourceItem.tr;
       const sourceEval = sourceItem.evalRes;
@@ -1065,7 +1086,7 @@ export default function App() {
       return {
         office: matchedTarget.feaOffice,
         hubOffice: targetItem.hub || sourceItem.hub,
-        matchTier: 'office34' as const,
+        matchTier: tier,
         sourceType,
         sourceTr,
         sourceEval,
@@ -1077,6 +1098,7 @@ export default function App() {
     };
 
     const usedTargetIds = new Set<string>();
+    const usedGoodSourceIds = new Set<string>();
     const allDistinctOffices = Array.from(new Set(overloadedList.map(t => t.tr.feaOffice)));
 
     // Priority 1 (อันดับแรก): จับคู่หม้อแปลงโหลดเกิน (>80%) กับ หม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกันเท่านั้น
@@ -1089,32 +1111,101 @@ export default function App() {
         const sItem = officeSources[si];
         const tItem = officeTargets[ti];
         usedTargetIds.add(tItem.tr.id);
-        rightsizingPassMatches.push(buildMatchRecord(sItem, tItem, 'rightsizing'));
+        rightsizingPassMatches.push(buildMatchRecord(sItem, tItem, 'rightsizing', 'office34'));
       });
     });
 
-    // Priority 2 (อันดับรอง): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกันเท่านั้น
-    const goodConditionPassMatches: typeof matches = [];
+    // Priority 2 (อันดับรอง - กฟฟ. เดียวกัน): นำหม้อแปลงโหลดเกิน (>80%) ที่เหลือ มาจับคู่กับ TR Good Condition (Batch R) ภายใน กฟฟ. เดียวกันก่อน (30 - 60%)
+    const goodConditionOfficeMatches: typeof matches = [];
+    const getGoodConditionOfficeEdgeCost = createGoodConditionEdgeCost(isInMatchLoadRange);
     allDistinctOffices.forEach(officeName => {
-      const officeSources = goodConditionSources.filter(e => e.tr.feaOffice === officeName);
+      const officeSources = goodConditionSources.filter(e => e.tr.feaOffice === officeName && !usedGoodSourceIds.has(e.tr.id));
       const officeTargets = overloadedList.filter(t => t.tr.feaOffice === officeName && !usedTargetIds.has(t.tr.id));
-      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getGoodConditionEdgeCost);
+      const pairs = solveMinCostMaxMatching(officeSources, officeTargets, getGoodConditionOfficeEdgeCost);
       pairs.forEach(([si, ti]) => {
         const sItem = officeSources[si];
         const tItem = officeTargets[ti];
         usedTargetIds.add(tItem.tr.id);
-        goodConditionPassMatches.push(buildMatchRecord(sItem, tItem, 'goodCondition'));
+        usedGoodSourceIds.add(sItem.tr.id);
+        goodConditionOfficeMatches.push(buildMatchRecord(sItem, tItem, 'goodCondition', 'office34'));
       });
     });
 
-    matches.push(...rightsizingPassMatches, ...goodConditionPassMatches);
-    // จัดเรียงผลลัพธ์: ให้หม้อแปลงปลายทาง (โหลดเกิน >80%) ที่มี % โหลดปัจจุบันมากสุดขึ้นก่อน และให้อันดับแรก (Rightsizing) มาก่อนเมื่อเท่ากัน
+    // Priority 3 (อันดับรอง - กฟฟ.13 จุดรวมงาน): นำหม้อแปลงโหลดเกิน (>80%) และ TR Good Condition (Batch R) ที่เหลือ มาจับคู่ภายใน กฟฟ.13 จุดรวมงานเดียวกัน (30 - 60%)
+    const goodConditionHub13Matches: typeof matches = [];
+    const getGoodConditionHub13EdgeCost = createGoodConditionEdgeCost(isInMatchLoadRange);
+    const distinctRemainingHubs = Array.from(
+      new Set(overloadedList.filter(t => !usedTargetIds.has(t.tr.id)).map(t => t.hub).filter(Boolean))
+    );
+    distinctRemainingHubs.forEach(hubName => {
+      const hubSources = goodConditionSources.filter(e => e.hub === hubName && !usedGoodSourceIds.has(e.tr.id));
+      const hubTargets = overloadedList.filter(t => t.hub === hubName && !usedTargetIds.has(t.tr.id));
+      const pairs = solveMinCostMaxMatching(hubSources, hubTargets, getGoodConditionHub13EdgeCost);
+      pairs.forEach(([si, ti]) => {
+        const sItem = hubSources[si];
+        const tItem = hubTargets[ti];
+        usedTargetIds.add(tItem.tr.id);
+        usedGoodSourceIds.add(sItem.tr.id);
+        goodConditionHub13Matches.push(buildMatchRecord(sItem, tItem, 'goodCondition', 'hub13'));
+      });
+    });
+
+    // Priority 4 (กรณีพิเศษ - กฟฟ.ใกล้เคียง): นำหม้อแปลงโหลดเกินที่ยังเหลือ มาจับคู่กับ TR Good Condition (Batch R) จาก กฟฟ.อื่นที่ใกล้เคียงกัน (30 - 60%)
+    const goodConditionNeighborMatches: typeof matches = [];
+    const remainingNeighborTargets = overloadedList.filter(t => !usedTargetIds.has(t.tr.id));
+    const remainingNeighborSources = goodConditionSources.filter(e => !usedGoodSourceIds.has(e.tr.id));
+    const getGoodConditionNeighborEdgeCost = (
+      sourceItem: { tr: TransformerRecord; evalRes: any; hub: string; goodMeta: TrMatchGoodMeta },
+      targetItem: { tr: TransformerRecord; hub: string }
+    ): number | null => {
+      const targetOfficeKey = normalizeOfficeKey(targetItem.tr.feaOffice);
+      const targetHubKey = normalizeOfficeKey(targetItem.hub);
+      const allowedNeighbors = NEIGHBOR_GOOD_OFFICES[targetOfficeKey] || NEIGHBOR_GOOD_OFFICES[targetHubKey];
+      if (!allowedNeighbors || allowedNeighbors.length === 0) return null;
+
+      const sourceOfficeKey = normalizeOfficeKey(sourceItem.tr.feaOffice);
+      const sourceHubKey = normalizeOfficeKey(sourceItem.hub);
+      const neighborRank = allowedNeighbors.findIndex(nb => nb === sourceOfficeKey || nb === sourceHubKey);
+      if (neighborRank === -1) return null;
+
+      const baseCost = getGoodConditionHub13EdgeCost(sourceItem, targetItem);
+      if (baseCost === null) return null;
+      return baseCost + neighborRank * 0.5;
+    };
+    const neighborPairs = solveMinCostMaxMatching(
+      remainingNeighborSources,
+      remainingNeighborTargets,
+      getGoodConditionNeighborEdgeCost
+    );
+    neighborPairs.forEach(([si, ti]) => {
+      const sItem = remainingNeighborSources[si];
+      const tItem = remainingNeighborTargets[ti];
+      usedTargetIds.add(tItem.tr.id);
+      usedGoodSourceIds.add(sItem.tr.id);
+      goodConditionNeighborMatches.push(buildMatchRecord(sItem, tItem, 'goodCondition', 'neighbor'));
+    });
+
+    matches.push(
+      ...rightsizingPassMatches,
+      ...goodConditionOfficeMatches,
+      ...goodConditionHub13Matches,
+      ...goodConditionNeighborMatches
+    );
+    // จัดเรียงผลลัพธ์: ให้หม้อแปลงปลายทาง (โหลดเกิน >80%) ที่มี % โหลดปัจจุบันมากสุดขึ้นก่อน, Rightsizing มาก่อน, และเรียง กฟฟ. เดียวกัน -> จุดรวมงาน -> กฟฟ.ใกล้เคียง
+    const tierRank: Record<'office34' | 'hub13' | 'neighbor', number> = {
+      office34: 0,
+      hub13: 1,
+      neighbor: 2
+    };
     matches.sort((a, b) => {
       if (b.targetTr.year3LoadPct !== a.targetTr.year3LoadPct) {
         return b.targetTr.year3LoadPct - a.targetTr.year3LoadPct;
       }
       if (a.sourceType !== b.sourceType) {
         return a.sourceType === 'rightsizing' ? -1 : 1;
+      }
+      if (a.matchTier !== b.matchTier) {
+        return tierRank[a.matchTier] - tierRank[b.matchTier];
       }
       return (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity);
     });
@@ -1133,6 +1224,18 @@ export default function App() {
   const goodConditionMatches = useMemo(
     () => trMatches.filter(m => m.sourceType === 'goodCondition'),
     [trMatches]
+  );
+  const goodConditionOfficeCount = useMemo(
+    () => goodConditionMatches.filter(m => m.matchTier === 'office34').length,
+    [goodConditionMatches]
+  );
+  const goodConditionHub13Count = useMemo(
+    () => goodConditionMatches.filter(m => m.matchTier === 'hub13').length,
+    [goodConditionMatches]
+  );
+  const goodConditionNeighborCount = useMemo(
+    () => goodConditionMatches.filter(m => m.matchTier === 'neighbor').length,
+    [goodConditionMatches]
   );
 
   // Breakdown of TR matches by rating (for Dashboard Rightsizing summary)
@@ -3463,10 +3566,13 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                   จับคู่หม้อแปลงโหลดเกินปีปัจจุบัน (&gt;80%, ขนาด 50 kVA 3 เฟสขึ้นไป ที่มีค่า Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
-                  <strong className="text-emerald-700"> อันดับแรกจับคู่กับหม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing)</strong> และ
+                  <strong className="text-emerald-700"> อันดับแรกจับคู่กับหม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกันเท่านั้น</strong>{' '}
+                  (<span className="font-mono font-semibold text-emerald-700">30 - 50%</span>) และ
                   <strong className="text-teal-700"> อันดับรองนำหม้อแปลงโหลดเกินที่เหลือมาจับคู่กับ TR Good Condition (Batch R)</strong>{' '}
-                  ทั้ง 2 อันดับจับคู่<strong>ภายใน กฟฟ. เดียวกันเท่านั้น</strong> (ไม่จับคู่ข้าม กฟฟ. ภายใต้ กฟฟ.13 จุดรวมงาน และไม่ซ้ำกัน) และควบคุมให้ % โหลดใหม่อยู่ในช่วง{' '}
-                  <span className="font-bold text-indigo-700 font-mono">30 - 50%</span>
+                  โดยพิจารณา<strong>ภายใน กฟฟ. เดียวกันก่อน</strong> แล้วจึงจับคู่ภายใน{' '}
+                  <strong className="text-indigo-700">กฟฟ.13 จุดรวมงาน</strong> และกรณีพิเศษจาก{' '}
+                  <strong className="text-amber-700">กฟฟ.ใกล้เคียง</strong> สำหรับเครื่องที่เหลือ (ไม่ซ้ำกัน, % โหลดใหม่ในช่วง{' '}
+                  <span className="font-bold text-indigo-700 font-mono">30 - 60%</span>)
                 </p>
               </div>
               <button
@@ -3479,14 +3585,19 @@ export default function App() {
             </div>
 
             <div className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 shadow-xs space-y-4">
-              {/* Row 1: Priority / Source Condition Filter (Strictly Same กฟฟ. Only) */}
+              {/* Row 1: Priority / Source Condition Filter */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="block text-[11px] font-semibold text-slate-500">
-                    1. เงื่อนไขหม้อแปลงต้นทาง (จับคู่ภายใน กฟฟ. เดียวกันเท่านั้น)
+                    1. เงื่อนไขหม้อแปลงต้นทาง (Rightsizing: กฟฟ. เดียวกัน • Batch R: กฟฟ. เดียวกัน → จุดรวมงาน → กฟฟ.ใกล้เคียง)
                   </label>
                   <span className="text-[11px] text-teal-700 font-medium">
                     คลัง TR Good Condition (Batch R): {trGoodConditionList.length.toLocaleString()} เครื่อง
+                    {goodConditionMatches.length > 0 && (
+                      <span className="text-slate-500 font-normal">
+                        {' '}(กฟฟ. เดียวกัน {goodConditionOfficeCount} • จุดรวมงาน {goodConditionHub13Count} • กฟฟ.ใกล้เคียง {goodConditionNeighborCount})
+                      </span>
+                    )}
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
@@ -3606,11 +3717,11 @@ export default function App() {
                   <span className="text-slate-300">|</span>
                   <span>
                     {matchSourceCondition === 'rightsizing' ? (
-                      <>เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-slate-700">30 - 50%</strong> (เฉพาะ กฟฟ. เดียวกัน)</>
+                      <>เกณฑ์ % โหลดใหม่ทั้ง 2 เครื่อง: <strong className="font-mono text-emerald-700">30 - 50%</strong> (เฉพาะ กฟฟ. เดียวกัน)</>
                     ) : matchSourceCondition === 'goodCondition' ? (
-                      <>เกณฑ์ % โหลดใหม่ปลายทาง: <strong className="font-mono text-teal-700">30 - 50%</strong> (เฉพาะ กฟฟ. เดียวกัน)</>
+                      <>เกณฑ์ % โหลดใหม่ปลายทาง: <strong className="font-mono text-teal-700">30 - 60%</strong> (กฟฟ. เดียวกันก่อน แล้วจึง กฟฟ.13 จุดรวมงาน)</>
                     ) : (
-                      <>เกณฑ์ % โหลดใหม่: <strong className="font-mono text-slate-700">30 - 50%</strong> (จับคู่เฉพาะ กฟฟ. เดียวกันทั้ง 2 อันดับ)</>
+                      <>เกณฑ์ % โหลดใหม่: Rightsizing <strong className="font-mono text-emerald-700">30 - 50%</strong> • TR Good Condition (Batch R) <strong className="font-mono text-indigo-700">30 - 60%</strong></>
                     )}
                   </span>
                 </div>
@@ -3690,11 +3801,21 @@ export default function App() {
                                 <span
                                   className={`inline-flex items-center w-fit px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                     isGoodRow
-                                      ? 'bg-teal-100 text-teal-800'
+                                      ? matchTier === 'neighbor'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : matchTier === 'hub13'
+                                          ? 'bg-indigo-100 text-indigo-800'
+                                          : 'bg-teal-100 text-teal-800'
                                       : 'bg-emerald-100 text-emerald-800'
                                   }`}
                                 >
-                                  {isGoodRow ? '2. TR Good Condition (Batch R)' : '1. เข้าเกณฑ์ Rightsizing'}
+                                  {isGoodRow
+                                    ? matchTier === 'neighbor'
+                                      ? '2. Batch R (กฟฟ.ใกล้เคียง)'
+                                      : matchTier === 'hub13'
+                                        ? '2. Batch R (จุดรวมงาน)'
+                                        : '2. Batch R (กฟฟ. เดียวกัน)'
+                                    : '1. เข้าเกณฑ์ Rightsizing'}
                                 </span>
                                 <div className="font-semibold text-slate-800">{office}</div>
                                 {hubOffice && (
@@ -3751,6 +3872,9 @@ export default function App() {
                                   <span>{sourceTr.trCode}</span>
                                   <ExternalLink className="w-3.5 h-3.5 text-emerald-500 group-hover:text-emerald-800 transition-colors" />
                                 </button>
+                              )}
+                              {isGoodRow && sourceTr.feaOffice !== targetTr.feaOffice && (
+                                <div className="text-[10px] text-indigo-700 font-sans font-semibold mt-0.5">สังกัดต้นทาง: {sourceTr.feaOffice}</div>
                               )}
                               {isGoodRow && goodMeta?.warehouseName && goodMeta.warehouseName !== '-' && (
                                 <div className="text-[10px] text-teal-700/80 font-sans font-medium mt-0.5">{goodMeta.warehouseName}</div>
@@ -4634,12 +4758,20 @@ export default function App() {
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                             matchedPair.sourceType === 'goodCondition'
-                              ? 'bg-teal-100 text-teal-800 border border-teal-200'
+                              ? matchedPair.matchTier === 'neighbor'
+                                ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                : matchedPair.matchTier === 'hub13'
+                                  ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                                  : 'bg-teal-100 text-teal-800 border border-teal-200'
                               : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                           }`}
                         >
                           {matchedPair.sourceType === 'goodCondition'
-                            ? '2. TR Good Condition (Batch R)'
+                            ? matchedPair.matchTier === 'neighbor'
+                              ? '2. TR Good Condition (Batch R - กฟฟ.ใกล้เคียง)'
+                              : matchedPair.matchTier === 'hub13'
+                                ? '2. TR Good Condition (Batch R - กฟฟ.13 จุดรวมงาน)'
+                                : '2. TR Good Condition (Batch R - กฟฟ. เดียวกัน)'
                             : '1. เข้าเกณฑ์ Rightsizing (กฟฟ. เดียวกัน)'}
                         </span>
                       </div>

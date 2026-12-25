@@ -86,7 +86,11 @@ export function exportTRMatchingToExcel(
     const hubName = m.hubOffice || m.sourceTr.hubOffice || m.office;
     const isGoodRow = m.sourceType === 'goodCondition' || Boolean(m.sourceTr?.isGoodConditionWarehouse);
     const tierLabel = isGoodRow
-      ? 'อันดับรอง: TR Good Condition - Batch R (กฟฟ. เดียวกัน)'
+      ? m.matchTier === 'neighbor'
+        ? 'อันดับรอง (กรณีพิเศษ): TR Good Condition - Batch R (กฟฟ.ใกล้เคียง)'
+        : m.matchTier === 'hub13'
+          ? 'อันดับรอง: TR Good Condition - Batch R (กฟฟ.13 จุดรวมงาน)'
+          : 'อันดับรอง: TR Good Condition - Batch R (กฟฟ. เดียวกัน)'
       : 'อันดับแรก: เข้าเกณฑ์ Rightsizing (กฟฟ. เดียวกัน)';
     const targetPhaseCurrents =
       m.targetTr.ia != null && m.targetTr.ib != null && m.targetTr.ic != null
