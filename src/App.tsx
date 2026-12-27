@@ -1319,14 +1319,14 @@ export default function App() {
     return [...knownInOrder, ...extraOffices];
   }, [trMatchesByConditionAndTier, matchHub, peaOffices]);
 
-  // พิกัดหม้อแปลงต้นทาง options available under selected condition (and Hub / Office if selected)
-  const matchSourceRatingOptions = useMemo(() => {
+  // พิกัดหม้อแปลงโหลดเกิน options available under selected condition (and Hub / Office if selected)
+  const matchTargetRatingOptions = useMemo(() => {
     const ratingSet = new Set<number>();
     trMatchesByConditionAndTier.forEach(({ hubOffice, sourceTr, targetTr }) => {
       if (matchHub !== 'all' && hubOffice !== matchHub) return;
       if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return;
-      if (sourceTr.ratedKva > 0) {
-        ratingSet.add(sourceTr.ratedKva);
+      if (targetTr.ratedKva > 0) {
+        ratingSet.add(targetTr.ratedKva);
       }
     });
     return Array.from(ratingSet).sort((a, b) => a - b);
@@ -1346,10 +1346,10 @@ export default function App() {
   }, [matchOffice, matchOfficeOptions]);
 
   useEffect(() => {
-    if (matchRating !== 'all' && !matchSourceRatingOptions.some(kva => String(kva) === matchRating)) {
+    if (matchRating !== 'all' && !matchTargetRatingOptions.some(kva => String(kva) === matchRating)) {
       setMatchRating('all');
     }
-  }, [matchRating, matchSourceRatingOptions]);
+  }, [matchRating, matchTargetRatingOptions]);
 
   const filteredMatches = useMemo(() => {
     return trMatchesByConditionAndTier.filter(({ office, hubOffice, sourceTr, targetTr }) => {
@@ -1357,7 +1357,7 @@ export default function App() {
       if (matchOffice !== 'all' && sourceTr.feaOffice !== matchOffice && targetTr.feaOffice !== matchOffice) return false;
       if (matchRating !== 'all') {
         const r = Number(matchRating);
-        if (sourceTr.ratedKva !== r) return false;
+        if (targetTr.ratedKva !== r) return false;
       }
       if (matchSearchQuery.trim()) {
         const q = matchSearchQuery.toLowerCase().trim();
@@ -2644,17 +2644,15 @@ export default function App() {
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">TR Matching</p>
                   <h3 className="text-2xl font-bold text-indigo-600 mt-1 tabular-nums">
-                    {rightsizingMatches.length.toLocaleString()} <span className="text-xs font-normal text-slate-500">คู่</span>
+                    {trMatches.length.toLocaleString()} <span className="text-xs font-normal text-slate-500">คู่</span>
                   </h3>
                   <p className="text-xs text-slate-600 mt-1.5 font-medium flex flex-wrap items-center gap-x-2">
-                    <span>100 kVA: <strong className="text-slate-900 font-mono">{matchStatsByRating.m100.toLocaleString()}</strong></span>
+                    <span>Rightsizing: <strong className="text-emerald-700 font-mono">{rightsizingMatches.length.toLocaleString()}</strong></span>
                     <span className="text-slate-300">|</span>
-                    <span>160 kVA: <strong className="text-slate-900 font-mono">{matchStatsByRating.m160.toLocaleString()}</strong></span>
-                    <span className="text-slate-300">|</span>
-                    <span>250 kVA: <strong className="text-slate-900 font-mono">{matchStatsByRating.m250.toLocaleString()}</strong></span>
+                    <span>Batch R: <strong className="text-teal-700 font-mono">{goodConditionMatches.length.toLocaleString()}</strong></span>
                   </p>
                   <p className="text-[11px] text-emerald-600 mt-1 font-medium">
-                    จับคู่ภายใน กฟฟ. เดียวกัน (% โหลดใหม่ &lt; 50%)
+                    Rightsizing (30–50%) • Batch R (30–60%)
                   </p>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-indigo-50 flex items-center justify-center text-indigo-600">
@@ -3565,7 +3563,7 @@ export default function App() {
                   การจับคู่หม้อแปลงโหลดเกิน (&gt;80%) กับหม้อแปลงเข้าเกณฑ์ลดขนาด และ TR Good Condition (Batch R)
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  จับคู่หม้อแปลงโหลดเกินปีปัจจุบัน (&gt;80%, ขนาด 50 kVA 3 เฟสขึ้นไป ที่มีค่า Ia, Ib, Ic ครบทั้ง 3 เฟส) โดย
+                  จับคู่หม้อแปลงโหลดเกินปีปัจจุบัน (หม้อแปลง 3 เฟส โหลด&gt;80%) โดย
                   <strong className="text-emerald-700"> อันดับแรกจับคู่กับหม้อแปลงเข้าเกณฑ์ลดขนาด (Rightsizing) ภายใน กฟฟ. เดียวกันเท่านั้น</strong>{' '}
                   (<span className="font-mono font-semibold text-emerald-700">30 - 50%</span>) และ
                   <strong className="text-teal-700"> อันดับรองนำหม้อแปลงโหลดเกินที่เหลือมาจับคู่กับ TR Good Condition (Batch R)</strong>{' '}
@@ -3691,7 +3689,7 @@ export default function App() {
 
                 <div className="lg:col-span-2 space-y-1">
                   <label className="block text-[11px] font-semibold text-slate-500">
-                    พิกัดหม้อแปลงต้นทาง
+                    พิกัดหม้อแปลงโหลดเกิน
                   </label>
                   <select
                     value={matchRating}
@@ -3699,7 +3697,7 @@ export default function App() {
                     className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="all">ทุกพิกัด kVA</option>
-                    {matchSourceRatingOptions.map(kva => (
+                    {matchTargetRatingOptions.map(kva => (
                       <option key={kva} value={String(kva)}>
                         พิกัด {kva} kVA
                       </option>

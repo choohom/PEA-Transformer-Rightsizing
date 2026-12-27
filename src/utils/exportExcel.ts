@@ -1,6 +1,7 @@
 import { TransformerRecord, evaluateTransformerRightsizing, getPlanWorkStatusLabel } from '../data/mockTransformers';
 import { TRGoodConditionRecord } from '../services/googleSheets';
 
+// v3-saved: Column E (% โหลด) export layout
 export function exportTransformersToExcel(transformers: TransformerRecord[], filename = 'PEA_Transformer_Rightsizing_Report.csv') {
   const headers = [
     'ลำดับ',

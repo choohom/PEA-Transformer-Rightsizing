@@ -1,0 +1,14 @@
+Saved version v3-saved.tar.gz at 2026-12-26T20:06:13-08:00
+Includes:
+- PEA Transformer Rightsizing System with Admin RBAC (กิตติ ชูหอม, อนุพงศ์ ตรังคนิเวศ, ซุลกอรนัย ฮูลู)
+- Dedicated TR Good Condition (Batch R) data page, Excel export, OAuth Sheets API v4 & public CSV sync, and import modal tab
+- TR Matching columns reordered: target overloaded transformer (>80%), original kVA, and new load (%) displayed before source transformer
+- Removed "< 30% current year" source option; replaced with TR Good Condition (Batch R)
+- Removed manual tier filter section; unified 4-tier automatic priority matching (no duplicates):
+  1. Rightsizing (same กฟฟ., new load 30-50% for both units) -> 51/65
+  2. TR Good Condition - Batch R (same กฟฟ., new load 30-60%) -> 3/65
+  3. TR Good Condition - Batch R (same กฟฟ.13 hub, new load 30-60%) -> 6/65
+  4. TR Good Condition - Batch R (special case: neighboring กฟฟ., new load 30-60%) -> 5/65
+- Total verified live matches: 65/65 overloaded transformers (0 remaining)
+- Color-coded tier badges (emerald / teal / indigo / amber), source office labels, detail modal badges, and Excel export tier labels
+- Plan work statuses with Firestore persistence & estimated loss reduction

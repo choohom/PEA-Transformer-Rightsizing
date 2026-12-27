@@ -164,7 +164,7 @@ export function parseSheetDataToTransformers(
     colHub13Index = foundHub !== -1 ? foundHub : -1;
   }
 
-  // Column E is index 4: ข้อมูลปีปัจจุบัน (%) [ตั้งต้น] (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ E)
+  // Column E is index 4: ข้อมูลปีปัจจุบัน (%) [ตั้งต้น] (จากชีท ข้อมูลปีปัจจุบัน คอลัมน์ E) [v3-saved]
   const COL_E_INDEX = 4;
   let colYCurrent = COL_E_INDEX;
   if (header.length > COL_E_INDEX) {
