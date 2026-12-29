@@ -33,7 +33,8 @@ import {
   Settings,
   Save,
   Pencil,
-  PackageCheck
+  PackageCheck,
+  ClipboardCheck
 } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -67,6 +68,7 @@ import {
   getAccessToken 
 } from './services/firebaseAuth';
 import { AuthGateScreen } from './components/AuthGateScreen';
+import { OpsaActionPlanTab } from './components/OpsaActionPlanTab';
 import { 
   TARGET_SPREADSHEET_ID, 
   fetchSpreadsheetInfo, 
@@ -75,6 +77,8 @@ import {
   findMatchingSheetTitles,
   parseTRGoodConditionRows,
   TRGoodConditionRecord,
+  parseOpsaActionPlanRows,
+  OpsaActionPlanRecord,
   SpreadsheetInfo 
 } from './services/googleSheets';
 import type { User } from 'firebase/auth';
@@ -426,7 +430,7 @@ function MapLibreContainer({
 export default function App() {
   const [transformers, setTransformers] = useState<TransformerRecord[]>([]);
   const [peaOffices, setPeaOffices] = useState<string[]>(PEA_OFFICES);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'database' | 'target' | 'pea34' | 'alerts' | 'trmatching' | 'map' | 'goodCondition'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'database' | 'target' | 'pea34' | 'alerts' | 'trmatching' | 'map' | 'goodCondition' | 'actionPlan2570'>('dashboard');
 
   const [selectedOffice, setSelectedOffice] = useState<string>('all');
   const [selectedRating, setSelectedRating] = useState<string>('all');
@@ -446,6 +450,7 @@ export default function App() {
   const [selectedPrior1Tab, setSelectedPrior1Tab] = useState<string>('ข้อมูล 1 ปีก่อน');
   const [selectedPrior2Tab, setSelectedPrior2Tab] = useState<string>('ข้อมูล 2 ปีก่อน');
   const [selectedTrGoodTab, setSelectedTrGoodTab] = useState<string>('TR Good Condition (Batch R)');
+  const [selectedOpsaTab, setSelectedOpsaTab] = useState<string>('Action Plan 2027_มาตรการที่ 9');
 
   // TR Good Condition (Batch R) state
   const [trGoodConditionList, setTrGoodConditionList] = useState<TRGoodConditionRecord[]>([]);
@@ -459,6 +464,10 @@ export default function App() {
   const [goodWarehouseFilter, setGoodWarehouseFilter] = useState<string>('all');
   const [goodPage, setGoodPage] = useState<number>(1);
   const GOOD_ITEMS_PER_PAGE = 20;
+
+  // Action Plan 2027_มาตรการที่ 9 state
+  const [opsaRecords, setOpsaRecords] = useState<OpsaActionPlanRecord[]>([]);
+  const [opsaStatus, setOpsaStatus] = useState<string>('ยังไม่ได้ซิงค์ข้อมูลชีท "Action Plan 2027_มาตรการที่ 9"');
 
   // Auth & Google Workspace OAuth State
   const [authReady, setAuthReady] = useState<boolean>(false);
@@ -1386,11 +1395,12 @@ export default function App() {
   }, [selectedOffice, selectedRating, searchQuery, filterEligibleOnly]);
 
   // States for Multi-sheet import
-  const [importTab, setImportTab] = useState<'current' | 'year1' | 'year2' | 'all' | 'goodCondition'>('current');
+  const [importTab, setImportTab] = useState<'current' | 'year1' | 'year2' | 'all' | 'goodCondition' | 'opsaActionPlan'>('current');
   const [currentYearInput, setCurrentYearInput] = useState<string>('');
   const [year1Input, setYear1Input] = useState<string>('');
   const [year2Input, setYear2Input] = useState<string>('');
   const [goodConditionInput, setGoodConditionInput] = useState<string>('');
+  const [opsaInput, setOpsaInput] = useState<string>('');
 
   // Dynamic filter options & computed views for TR Good Condition (Batch R)
   const goodOfficeOptions = useMemo(() => {
@@ -2078,6 +2088,25 @@ export default function App() {
           setGoodConditionStatus('ไม่พบแท็บ "TR Good Condition (Batch R)" ในไฟล์ Google Sheets นี้ (สามารถนำเข้า CSV/TSV ด้วยตนเองได้)');
         }
 
+        // Fetch Action Plan 2027_มาตรการที่ 9 sheet if available
+        const opsaTitle = autoMatch.opsaTitle || tabTitles.find(t => t === selectedOpsaTab) || '';
+        let opsaLoadedCount = 0;
+        if (opsaTitle && tabTitles.includes(opsaTitle)) {
+          setSelectedOpsaTab(opsaTitle);
+          try {
+            const opsaRows = await fetchSheetValues(sheetId, opsaTitle, token);
+            const parsedOpsa = parseOpsaActionPlanRows(opsaRows);
+            setOpsaRecords(parsedOpsa);
+            opsaLoadedCount = parsedOpsa.length;
+            setOpsaStatus(`ซิงค์ชีท "${opsaTitle}" สำเร็จ ${parsedOpsa.length.toLocaleString()} รายการ`);
+          } catch (e) {
+            console.warn('Could not fetch Action Plan 2027_มาตรการที่ 9 sheet', e);
+            setOpsaStatus(`ไม่สามารถอ่านชีท "${opsaTitle}" ได้`);
+          }
+        } else {
+          setOpsaStatus('ไม่พบแท็บ "Action Plan 2027_มาตรการที่ 9" ในไฟล์ Google Sheets นี้ (สามารถนำเข้า CSV/TSV ด้วยตนเองได้)');
+        }
+
         const parsed = parseSheetDataToTransformers(baseRows, prior1Rows, prior2Rows);
         if (parsed.transformers.length > 0) {
           setTransformers(parsed.transformers);
@@ -2086,7 +2115,7 @@ export default function App() {
           }
           const nowStr = new Date().toLocaleTimeString('th-TH');
           setLastSyncTime(nowStr);
-          setSyncStatus(`ซิงค์ข้อมูลสำเร็จ: ฐานข้อมูลจาก Google Sheets ID: ${sheetId} ชีท "${baseTitle}" (คอลัมน์ A เป็น PEA หม้อแปลง) วิเคราะห์ย้อนหลัง 2 ปี (${prior1Title ? `"${prior1Title}", ` : ''}${prior2Title ? `"${prior2Title}", ` : ''}) โหลดแล้ว ${parsed.transformers.length.toLocaleString()} รายการ${trGoodLoadedCount > 0 ? ` | TR Good Condition ${trGoodLoadedCount.toLocaleString()} รายการ` : ''} (เวลา ${nowStr})`);
+          setSyncStatus(`ซิงค์ข้อมูลสำเร็จ: ฐานข้อมูลจาก Google Sheets ID: ${sheetId} ชีท "${baseTitle}" (คอลัมน์ A เป็น PEA หม้อแปลง) วิเคราะห์ย้อนหลัง 2 ปี (${prior1Title ? `"${prior1Title}", ` : ''}${prior2Title ? `"${prior2Title}", ` : ''}) โหลดแล้ว ${parsed.transformers.length.toLocaleString()} รายการ${trGoodLoadedCount > 0 ? ` | TR Good Condition ${trGoodLoadedCount.toLocaleString()} รายการ` : ''}${opsaLoadedCount > 0 ? ` | แผน 2570 มาตรการ 9 ${opsaLoadedCount.toLocaleString()} รายการ` : ''} (เวลา ${nowStr})`);
           setIsSyncing(false);
           return;
         }
@@ -2183,6 +2212,26 @@ export default function App() {
         }
       } catch {
         setGoodConditionStatus('ไม่สามารถดึงข้อมูลชีท "TR Good Condition (Batch R)" อัตโนมัติได้ กรุณาเข้าสู่ระบบ Google หรือกด "นำเข้าชีท"');
+      }
+
+      // Fetch Action Plan 2027_มาตรการที่ 9 public CSV fallback
+      try {
+        const opsaSheetName = encodeURIComponent(selectedOpsaTab || 'Action Plan 2027_มาตรการที่ 9');
+        const respOpsa = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${opsaSheetName}`);
+        if (respOpsa.ok) {
+          const text = await respOpsa.text();
+          if (text && !text.startsWith('<!DOCTYPE') && !text.includes('ServiceLogin')) {
+            const parsedOpsa = parseOpsaActionPlanRows(parseCsvRows(text));
+            if (parsedOpsa.length > 0) {
+              setOpsaRecords(parsedOpsa);
+              setOpsaStatus(`ซิงค์ชีท "${selectedOpsaTab || 'Action Plan 2027_มาตรการที่ 9'}" สำเร็จ ${parsedOpsa.length.toLocaleString()} รายการ`);
+            } else {
+              setOpsaStatus(`ไม่พบแถวแผนปฏิบัติการ 2570 ในชีท "${selectedOpsaTab || 'Action Plan 2027_มาตรการที่ 9'}"`);
+            }
+          }
+        }
+      } catch {
+        setOpsaStatus('ไม่สามารถดึงข้อมูลชีท "Action Plan 2027_มาตรการที่ 9" อัตโนมัติได้ กรุณาเข้าสู่ระบบ Google หรือกด "นำเข้าชีท"');
       }
 
       let success = false;
@@ -2570,6 +2619,7 @@ export default function App() {
               { id: 'map', label: 'แผนที่หม้อแปลง', icon: Layers, count: null },
               { id: 'trmatching', label: 'TR Matching', icon: Shuffle, count: trMatches.length, badgeColor: 'bg-indigo-100 text-indigo-700' },
               { id: 'goodCondition', label: 'TR Good Condition (Batch R)', icon: PackageCheck, count: trGoodConditionList.length, badgeColor: 'bg-teal-100 text-teal-700' },
+              { id: 'actionPlan2570', label: 'แผนปฏิบัติการ 2570', icon: ClipboardCheck, count: opsaRecords.length, badgeColor: 'bg-amber-100 text-amber-800' },
               { id: 'database', label: 'รายการหม้อแปลงทั้งหมด', icon: Layers, count: stats.total },
               { id: 'pea34', label: 'วิเคราะห์ราย 34 กฟฟ.', icon: Building2, count: 34 },
               { id: 'alerts', label: 'ศูนย์แจ้งเตือนอัตโนมัติ', icon: Bell, count: stats.totalEligible }
@@ -4260,9 +4310,6 @@ export default function App() {
                     </p>
                   </div>
                 </div>
-                <p className="text-[11px] text-slate-500 pt-1">
-                  สถานะชีท: <span className="font-medium text-teal-700">{goodConditionStatus}</span>
-                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <button
@@ -4637,6 +4684,31 @@ export default function App() {
               </div>
             )}
           </div>
+        )}
+
+        {/* ================= TAB 8: OPSA_All TR (Action Plan 2570 Measure 9) ================= */}
+        {activeTab === 'actionPlan2570' && (
+          <OpsaActionPlanTab
+            records={opsaRecords}
+            statusText={opsaStatus}
+            isSyncing={isSyncing}
+            onSync={() => handleSyncGoogleSheet(accessToken || undefined)}
+            onOpenImport={() => {
+              setImportTab('opsaActionPlan');
+              setShowImportModal(true);
+            }}
+            onLocateTransformer={(trCode, officeName) => {
+              const found = transformers.find(t => t.trCode === trCode);
+              if (found) {
+                handleShowTransformerOnMap(found);
+              } else {
+                setMapOffice(officeName && officeName !== '-' ? officeName : 'all');
+                setMapRating('all');
+                setMapSearchQuery(trCode);
+                setActiveTab('map');
+              }
+            }}
+          />
         )}
       </main>
 
@@ -5066,6 +5138,17 @@ export default function App() {
               >
                 5. TR Good Condition (Batch R) {goodConditionInput ? '✓' : ''}
               </button>
+              <button
+                type="button"
+                onClick={() => setImportTab('opsaActionPlan')}
+                className={`py-2 px-3 border-b-2 rounded-t-lg transition-colors cursor-pointer whitespace-nowrap ${
+                  importTab === 'opsaActionPlan'
+                    ? 'border-amber-600 text-amber-800 bg-amber-50 font-bold'
+                    : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                }`}
+              >
+                6. Action Plan 2027_มาตรการที่ 9 {opsaInput ? '✓' : ''}
+              </button>
             </div>
 
             <div className="text-xs text-slate-600 space-y-1.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
@@ -5109,6 +5192,14 @@ export default function App() {
                   </p>
                 </div>
               )}
+              {importTab === 'opsaActionPlan' && (
+                <div>
+                  <p className="font-bold text-amber-900">📋 ชีท &ldquo;Action Plan 2027_มาตรการที่ 9&rdquo; (ติดตามแผนปฏิบัติการ 2570):</p>
+                  <p className="text-slate-600">
+                    ระบบจะอ่านและแสดงผลเรียงตามคอลัมน์ <strong>A, I, M, AG, AL, AM, AN, D, J, AF, AK</strong> (PEA หม้อแปลง, LOCATION, kVA, กฟฟ., Load %, Vmin, UB %, WBS, jobStatus, Action Plan 2027, ผลดำเนินการ)
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -5119,6 +5210,7 @@ export default function App() {
                   {importTab === 'year2' && 'วางข้อความชีท "ข้อมูล 2 ปีก่อน" (TSV / CSV):'}
                   {importTab === 'all' && 'วางข้อมูลรวมทุกชีท (TSV / CSV):'}
                   {importTab === 'goodCondition' && 'วางข้อความชีท "TR Good Condition (Batch R)" (TSV / CSV):'}
+                  {importTab === 'opsaActionPlan' && 'วางข้อความชีท "Action Plan 2027_มาตรการที่ 9" (TSV / CSV):'}
                 </label>
                 <label className="text-indigo-600 font-semibold cursor-pointer hover:underline flex items-center gap-1">
                   <FileUp className="w-3.5 h-3.5" />
@@ -5138,6 +5230,7 @@ export default function App() {
                             else if (importTab === 'year1') setYear1Input(content);
                             else if (importTab === 'year2') setYear2Input(content);
                             else if (importTab === 'goodCondition') setGoodConditionInput(content);
+                            else if (importTab === 'opsaActionPlan') setOpsaInput(content);
                             else setPastedText(content);
                           }
                         };
@@ -5191,6 +5284,15 @@ export default function App() {
                   onChange={(e) => setGoodConditionInput(e.target.value)}
                   placeholder="วางข้อมูลจากชีท TR Good Condition (Batch R) ที่นี่ (PEA หม้อแปลง, พิกัด (kVA), เฟส, กฟฟ., Batch, อายุ (ปี), Health, ผลการคัดแยก, ชื่อคลังพัสดุ)..."
                   className="w-full p-3 text-xs font-mono border border-slate-300 rounded-xl focus:outline-none focus:border-teal-500 bg-slate-50"
+                />
+              )}
+              {importTab === 'opsaActionPlan' && (
+                <textarea
+                  rows={8}
+                  value={opsaInput}
+                  onChange={(e) => setOpsaInput(e.target.value)}
+                  placeholder="วางข้อมูลจากชีท Action Plan 2027_มาตรการที่ 9 ที่นี่ (คอลัมน์ A–AN: PEA หม้อแปลง, LOCATION, kVA, กฟฟ., Load %, Vmin, UB %, WBS, jobStatus, Action Plan 2027, ผลดำเนินการ)..."
+                  className="w-full p-3 text-xs font-mono border border-slate-300 rounded-xl focus:outline-none focus:border-amber-500 bg-slate-50"
                 />
               )}
             </div>
@@ -5250,6 +5352,27 @@ export default function App() {
                       }
                       return;
                     }
+                    if (importTab === 'opsaActionPlan') {
+                      const raw = opsaInput.trim();
+                      if (!raw) {
+                        setImportStatus('กรุณาวางข้อมูลหรือเลือกไฟล์ CSV ของชีท "Action Plan 2027_มาตรการที่ 9" ก่อนกดนำเข้า');
+                        return;
+                      }
+                      const parsedOpsa = parseOpsaActionPlanRows(parseCsvRows(raw));
+                      if (parsedOpsa.length > 0) {
+                        setOpsaRecords(parsedOpsa);
+                        setOpsaStatus(`นำเข้าข้อมูลด้วยตนเองสำเร็จ ${parsedOpsa.length.toLocaleString()} รายการ`);
+                        setImportStatus(`นำเข้าสำเร็จ: โหลดข้อมูล Action Plan 2027_มาตรการที่ 9 จำนวน ${parsedOpsa.length.toLocaleString()} รายการเรียบร้อยแล้ว`);
+                        setActiveTab('actionPlan2570');
+                        setTimeout(() => {
+                          setShowImportModal(false);
+                          setImportStatus('');
+                        }, 900);
+                      } else {
+                        setImportStatus('ไม่พบรายการแผนปฏิบัติการ 2570 กรุณาตรวจสอบคอลัมน์ AF (Action Plan 2027) และ AK (ผลดำเนินการ)');
+                      }
+                      return;
+                    }
                     const baseContent = currentYearInput.trim() || pastedText.trim();
                     if (!baseContent) {
                       setImportStatus('กรุณาวางข้อมูลชีท "ข้อมูลปีปัจจุบัน" (คอลัมน์ A: PEA หม้อแปลง) ก่อนกดประมวลผล');
@@ -5269,11 +5392,19 @@ export default function App() {
                   className={`px-4 py-2 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer flex items-center gap-2 ${
                     importTab === 'goodCondition'
                       ? 'bg-teal-600 hover:bg-teal-500'
-                      : 'bg-indigo-600 hover:bg-indigo-500'
+                      : importTab === 'opsaActionPlan'
+                        ? 'bg-amber-600 hover:bg-amber-500'
+                        : 'bg-indigo-600 hover:bg-indigo-500'
                   }`}
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>{importTab === 'goodCondition' ? 'นำเข้าข้อมูล TR Good Condition (Batch R)' : 'ประมวลผลวิเคราะห์ย้อนกลับ 2 ปี'}</span>
+                  <span>
+                    {importTab === 'goodCondition'
+                      ? 'นำเข้าข้อมูล TR Good Condition (Batch R)'
+                      : importTab === 'opsaActionPlan'
+                        ? 'นำเข้าข้อมูล Action Plan 2027_มาตรการที่ 9'
+                        : 'ประมวลผลวิเคราะห์ย้อนกลับ 2 ปี'}
+                  </span>
                 </button>
               </div>
             </div>

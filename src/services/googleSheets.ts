@@ -24,6 +24,7 @@ export function findMatchingSheetTitles(tabTitles: string[]): {
   prior1Title?: string;
   prior2Title?: string;
   trGoodTitle?: string;
+  opsaTitle?: string;
 } {
   // 1. Base sheet: ข้อมูลปีปัจจุบัน
   const baseTitle = 
@@ -48,7 +49,14 @@ export function findMatchingSheetTitles(tabTitles: string[]): {
     tabTitles.find(t => /tr\s*good\s*condition.*batch\s*r/i.test(t)) ||
     tabTitles.find(t => /tr.*good|good.*condition|batch.*r|รื้อถอน|สภาพดี|คลังพัสดุ/i.test(t));
 
-  return { baseTitle, prior1Title, prior2Title, trGoodTitle };
+  // 5. Action Plan 2027_มาตรการที่ 9: ติดตามแผนปฏิบัติการ 2570 มาตรการที่ 9 หม้อแปลงระบบจำหน่าย
+  const opsaTitle =
+    tabTitles.find(t => /^action\s*plan\s*2027[\s_]*มาตรการ(ที่)?\s*9$/i.test(t.trim())) ||
+    tabTitles.find(t => /action\s*plan\s*2027.*มาตรการ.*9/i.test(t)) ||
+    tabTitles.find(t => /มาตรการ.*9/i.test(t)) ||
+    tabTitles.find(t => /^opsa[\s_]*all[\s_]*tr$/i.test(t.trim()));
+
+  return { baseTitle, prior1Title, prior2Title, trGoodTitle, opsaTitle };
 }
 
 /**
@@ -568,6 +576,130 @@ export function parseTRGoodConditionRows(rows: string[][]): TRGoodConditionRecor
       health,
       sortResult,
       warehouseName
+    });
+  }
+
+  return results;
+}
+
+export interface OpsaActionPlanRecord {
+  id: string;
+  trCode: string; // Col A (idx 0): PEA หม้อแปลง
+  location: string; // Col I (idx 8): LOCATION
+  ratedKva: number | null; // Col M (idx 12): kva
+  office34: string; // Col AG (idx 32): กฟฟ.
+  loadPct: number | null; // Col AL (idx 37): Load (%)
+  minVoltage: number | null; // Col AM (idx 38): Vmin (V)
+  ubPct: number | null; // Col AN (idx 39): UB (%)
+  wbs: string; // Col D (idx 3): WBS
+  jobStatus: string; // Col J (idx 9): jobStatus
+  actionPlan2027: string; // Col AF (idx 31): Action Plan 2027
+  resultStatus: string; // Col AK (idx 36): ผลดำเนินการ
+  // Grouping helpers from the same sheet
+  hub13: string; // Col AH (idx 33): กฟฟ.13 จุดรวมงาน
+  officeClass: string; // Col AI (idx 34): ชั้น กฟฟ.
+  feeder: string; // Col Z (idx 25): FEEDERID (optional context)
+}
+
+const isSheetEmptyOrNA = (val: string): boolean => {
+  const trimmed = val.trim();
+  return !trimmed || trimmed === '#N/A' || trimmed === '-' || trimmed.toUpperCase() === 'N/A';
+};
+
+const parseNullableNumber = (raw: string): number | null => {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[^0-9.-]/g, '');
+  if (!cleaned || cleaned === '-' || cleaned === '.') return null;
+  const num = Number(cleaned);
+  return isNaN(num) ? null : Number(num.toFixed(2));
+};
+
+/**
+ * Parse rows from sheet "Action Plan 2027_มาตรการที่ 9".
+ * Column order for display: A, I, M, AG, AL, AM, AN, D, J, AF, AK
+ * (plus AH = กฟฟ.13 จุดรวมงาน, AI = ชั้น กฟฟ., Z = FEEDERID).
+ */
+export function parseOpsaActionPlanRows(rows: string[][]): OpsaActionPlanRecord[] {
+  if (!rows || rows.length < 2) return [];
+
+  let headerRowIdx = 0;
+  for (let r = 0; r < Math.min(4, rows.length); r++) {
+    const joined = (rows[r] || []).join(' ');
+    if (/action\s*plan|ผลดำเนินการ|pea.*หม้อแปลง|location|jobstatus/i.test(joined)) {
+      headerRowIdx = r;
+      break;
+    }
+  }
+
+  const header = (rows[headerRowIdx] || []).map(c => String(c || '').replace(/\s+/g, ' ').trim());
+
+  const findHeader = (pattern: RegExp, fallbackIdx: number): number => {
+    const found = header.findIndex(h => h && pattern.test(h));
+    if (found !== -1) return found;
+    return header.length > fallbackIdx ? fallbackIdx : -1;
+  };
+
+  // Detect "Action Plan 2027_มาตรการที่ 9" layout (has >= 40 cols with Load (%)/Vmin/UB at AL-AN)
+  const isNewMeasure9Layout =
+    header.length >= 40 ||
+    /^location$/i.test(header[8] || '') ||
+    /^wbs$/i.test(header[3] || '') ||
+    /^load\s*\(%\)$/i.test(header[37] || '');
+
+  const colCode = isNewMeasure9Layout ? 0 : findHeader(/pea.*หม้อแปลง/i, 0);
+  const colWbs = isNewMeasure9Layout ? 3 : findHeader(/^wbs$/i, 3);
+  const colLoc = isNewMeasure9Layout ? 8 : findHeader(/location|สถานที่ติดตั้ง|สถานที่/i, 8);
+  const colJobStatus = isNewMeasure9Layout ? 9 : findHeader(/jobstatus/i, 9);
+  const colKva = isNewMeasure9Layout ? 12 : findHeader(/^kva$|^พิกัด$/i, 12);
+  const colFeeder = isNewMeasure9Layout ? 25 : findHeader(/feederid|ฟีดเดอร์|feeder/i, 25);
+  const colActionPlan = isNewMeasure9Layout ? 31 : findHeader(/action\s*plan/i, 31);
+  const colOffice34 = isNewMeasure9Layout ? 32 : findHeader(/^กฟฟ\.?$|34\s*กฟฟ/i, 32);
+  const colHub13 = isNewMeasure9Layout ? 33 : findHeader(/13\s*จุดรวมงาน|จุดรวมงาน/i, 33);
+  const colOfficeClass = isNewMeasure9Layout ? 34 : findHeader(/ชั้น\s*กฟฟ/i, 34);
+  const colResult = isNewMeasure9Layout ? 36 : findHeader(/ผลดำเนินการ/i, 36);
+  const colLoad = isNewMeasure9Layout ? 37 : findHeader(/^load\s*\(%\)$|^%\s*โหลด$/i, 37);
+  const colMinVolt = isNewMeasure9Layout ? 38 : findHeader(/^vmin|แรงดันต่ำสุด/i, 38);
+  const colUb = isNewMeasure9Layout ? 39 : findHeader(/^ub\s*\(%\)$|%\s*ub/i, 39);
+
+  const getCell = (row: string[], idx: number): string => {
+    if (idx < 0 || idx >= row.length || row[idx] === undefined || row[idx] === null) return '';
+    return String(row[idx]).replace(/^"|"$/g, '').trim();
+  };
+
+  const results: OpsaActionPlanRecord[] = [];
+  for (let i = headerRowIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.length === 0) continue;
+
+    const rawCode = getCell(row, colCode);
+    if (!rawCode || /^(pea\s*หม้อแปลง|ลำดับ|หัวข้อ|รวม)/i.test(rawCode)) continue;
+
+    const actionPlan2027 = getCell(row, colActionPlan);
+    if (isSheetEmptyOrNA(actionPlan2027)) continue;
+
+    const trCode = formatPeaTransformerCode(rawCode);
+    const office34 = getCell(row, colOffice34) || '-';
+    const hub13 = getCell(row, colHub13) || getHub13ForOffice(office34) || '-';
+    const officeClass = getCell(row, colOfficeClass) || '-';
+    const rawResult = getCell(row, colResult);
+    const resultStatus = isSheetEmptyOrNA(rawResult) ? 'ไม่ระบุ' : rawResult;
+
+    results.push({
+      id: `ap2027_${i}_${trCode}`,
+      trCode,
+      location: getCell(row, colLoc) || '-',
+      ratedKva: parseNullableNumber(getCell(row, colKva)),
+      office34,
+      loadPct: parseNullableNumber(getCell(row, colLoad)),
+      minVoltage: parseNullableNumber(getCell(row, colMinVolt)),
+      ubPct: parseNullableNumber(getCell(row, colUb)),
+      wbs: getCell(row, colWbs) || '-',
+      jobStatus: getCell(row, colJobStatus) || '-',
+      actionPlan2027,
+      resultStatus,
+      hub13,
+      officeClass,
+      feeder: getCell(row, colFeeder) || '-'
     });
   }
 

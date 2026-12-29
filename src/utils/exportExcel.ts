@@ -1,5 +1,5 @@
 import { TransformerRecord, evaluateTransformerRightsizing, getPlanWorkStatusLabel } from '../data/mockTransformers';
-import { TRGoodConditionRecord } from '../services/googleSheets';
+import { TRGoodConditionRecord, OpsaActionPlanRecord } from '../services/googleSheets';
 
 // v3-saved: Column E (% โหลด) export layout
 export function exportTransformersToExcel(transformers: TransformerRecord[], filename = 'PEA_Transformer_Rightsizing_Report.csv') {
@@ -182,3 +182,50 @@ export function exportTRGoodConditionToExcel(
   document.body.removeChild(link);
 }
 
+export function exportOpsaActionPlanToExcel(
+  records: OpsaActionPlanRecord[],
+  filename = 'Action_Plan_2027_Measure_9.csv'
+) {
+  const esc = (val: string | number | null | undefined) =>
+    `"${String(val ?? '-').replace(/"/g, '""')}"`;
+
+  const headers = [
+    'ลำดับ',
+    'PEA หม้อแปลง (A)',
+    'LOCATION (I)',
+    'kVA (M)',
+    'กฟฟ. (AG)',
+    'Load (%) (AL)',
+    'Vmin (V) (AM)',
+    'UB (%) (AN)',
+    'WBS (D)',
+    'jobStatus (J)',
+    'Action Plan 2027 (AF)',
+    'ผลดำเนินการ (AK)'
+  ];
+
+  const rows = records.map((rec, idx) => [
+    idx + 1,
+    esc(rec.trCode),
+    esc(rec.location),
+    rec.ratedKva !== null ? rec.ratedKva : '-',
+    esc(rec.office34),
+    rec.loadPct !== null ? rec.loadPct.toFixed(2) : '-',
+    rec.minVoltage !== null ? rec.minVoltage.toFixed(2) : '-',
+    rec.ubPct !== null ? rec.ubPct.toFixed(2) : '-',
+    esc(rec.wbs),
+    esc(rec.jobStatus),
+    esc(rec.actionPlan2027),
+    esc(rec.resultStatus)
+  ]);
+
+  const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
